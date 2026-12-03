@@ -21,6 +21,7 @@ namespace D365Tools.TranslationManager
     public class TranslationManagerControl : PluginControlBase, IGitHubPlugin, IHelpPlugin
     {
         private const string LangColumnPrefix = "lang_";
+        private const string ExpandColumn = "exp";
         private static readonly ItemArea[] Areas = { ItemArea.Entity, ItemArea.Fields, ItemArea.Options, ItemArea.Forms };
 
         private readonly Dictionary<string, EntityTranslations> _details = new Dictionary<string, EntityTranslations>(StringComparer.OrdinalIgnoreCase);
@@ -35,6 +36,11 @@ namespace D365Tools.TranslationManager
         private EnvLanguages _envLanguages;
         private List<int> _languages = new List<int>();
         private bool _busy, _saving, _filling;
+
+        /// <summary>Expanded columns in the Columns tab ("entity.attribute") and the child rows currently shown under them.</summary>
+        private readonly HashSet<string> _expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<DataGridViewRow> _childRows = new HashSet<DataGridViewRow>();
+        private ToolStripDropDownButton _ddExpand;
         private int _operations;
 
         private ToolStrip _toolbar;
@@ -113,6 +119,12 @@ namespace D365Tools.TranslationManager
             _btnReloadEntity = UiTheme.Button("Reload table", "Read the labels of the selected table again from Dataverse (discards its unsaved changes)", (s, e) => ReloadCurrentEntity());
             _btnOnlyMissing = UiTheme.Toggle("Only missing", "Only show texts that are empty in one of the selected languages", false, (s, e) => FillDetailGrids());
             _btnShowDescriptions = UiTheme.Toggle("Descriptions", "Also show column descriptions (tooltips) in the Columns tab", false, (s, e) => FillDetailGrids());
+            _ddExpand = new ToolStripDropDownButton("Column details")
+            {
+                ToolTipText = "Columns tab: click ▸ next to a column to see where else it appears (forms, choices, relationship, views)\nand translate it right there. Choose here what is shown."
+            };
+            Menus.KeepOpenOnCheck(_ddExpand);
+            BuildExpandMenu();
             _ddLanguages = new ToolStripDropDownButton("Languages") { ToolTipText = "Which languages to show and edit (saved per tool)" };
             Menus.KeepOpenOnCheck(_ddLanguages);
             _ddTheme = Menus.ThemeMenu(ChangeTheme);
@@ -135,6 +147,7 @@ namespace D365Tools.TranslationManager
                 _btnOnlyMissing,
                 _btnShowDescriptions,
                 new ToolStripSeparator(),
+                _ddExpand,
                 _ddLanguages,
                 _ddTheme,
                 _btnSave,
@@ -271,9 +284,37 @@ namespace D365Tools.TranslationManager
                     break;
             }
 
+            if (area == ItemArea.Fields)
+            {
+                var expand = UiTheme.TextColumn(ExpandColumn, "", 46);
+                expand.ToolTipText = "Click ▸ to show where else this column appears (forms, choices, description, relationship, views)\nand translate it right there. “Column details” in the toolbar chooses what is shown.";
+                grid.Columns.Add(expand);
+            }
             grid.Columns.Add(UiTheme.TextColumn("info1", headers[0], widths[0]));
             grid.Columns.Add(UiTheme.TextColumn("info2", headers[1], widths[1]));
             grid.Columns.Add(UiTheme.TextColumn("info3", headers[2], widths[2]));
+
+            if (area == ItemArea.Fields)
+            {
+                // child rows must stay directly under their column → no sorting here
+                foreach (DataGridViewColumn col in grid.Columns) col.SortMode = DataGridViewColumnSortMode.NotSortable;
+                grid.CellMouseClick += (s, e) =>
+                {
+                    if (e.Button == MouseButtons.Left && e.RowIndex >= 0 && e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex].Name == ExpandColumn)
+                        ToggleExpand(grid.Rows[e.RowIndex]);
+                };
+                grid.KeyDown += (s, e) =>
+                {
+                    var row = grid.CurrentRow;
+                    if (row == null || grid.IsCurrentCellInEditMode) return;
+                    var onExpander = grid.CurrentCell?.OwningColumn?.Name == ExpandColumn && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter);
+                    if (onExpander || e.KeyCode == Keys.Add || e.KeyCode == Keys.Subtract)
+                    {
+                        e.Handled = true;
+                        ToggleExpand(row, e.KeyCode == Keys.Add ? true : e.KeyCode == Keys.Subtract ? false : (bool?)null);
+                    }
+                };
+            }
 
             grid.CellFormatting += DetailGrid_CellFormatting;
             grid.CellBeginEdit += DetailGrid_CellBeginEdit;
@@ -639,50 +680,240 @@ namespace D365Tools.TranslationManager
 
         private void FillDetailGrids()
         {
-            var details = CurrentDetails;
-            var search = _txtDetailSearch.Text.Trim();
             // commit a cell that is being typed in BEFORE refilling, otherwise the input would be lost
             foreach (var grid in _grids.Values.Where(g => g.IsCurrentCellInEditMode)) grid.EndEdit();
+            foreach (var area in Areas) FillGrid(area);
+            UpdateDetailTitle();
+            UpdateExplain();
+        }
+
+        private void FillGrid(ItemArea area)
+        {
+            var details = CurrentDetails;
+            var search = _txtDetailSearch.Text.Trim();
+            var grid = _grids[area];
+            if (grid.IsCurrentCellInEditMode) grid.EndEdit();
             _filling = true;
             try
             {
-                foreach (var area in Areas)
-                {
-                    var grid = _grids[area];
-                    var all = details?.ItemsFor(area) ?? new List<TranslationItem>();
-                    var rows = all
-                        .Where(i => i.Matches(search))
+                var all = details?.ItemsFor(area) ?? new List<TranslationItem>();
+                var rows = area == ItemArea.Fields && details != null
+                    ? ColumnRows(details, grid, search)
+                    : all.Where(i => i.Matches(search))
                         .Where(i => !_btnOnlyMissing.Checked || i.IsMissingAny(_languages) || i.Dirty)
-                        .Where(i => area != ItemArea.Fields || _btnShowDescriptions.Checked || i.Kind != ItemKind.AttributeDescription || i.Dirty)
                         .Select(i => CreateDetailRow(grid, i))
-                        .ToArray();
-                    UiHelpers.Refill(grid, rows);
-                    UpdatePivotTitle(area, rows.Length);
-                }
+                        .ToList();
+                UiHelpers.Refill(grid, rows.ToArray());
+                UpdatePivotTitle(area);
             }
             finally
             {
                 _filling = false;
             }
-            UpdateDetailTitle();
+        }
+
+        /// <summary>Columns tab: one row per column, plus the places it appears when the column is expanded.</summary>
+        private List<DataGridViewRow> ColumnRows(EntityTranslations details, DataGridView grid, string search)
+        {
+            _childRows.Clear();
+            var visible = VisibleOccurrences;
+            var rows = new List<DataGridViewRow>();
+            foreach (var item in details.FieldItems)
+            {
+                var isColumn = item.Kind == ItemKind.AttributeDisplayName;
+                if (!isColumn && !_btnShowDescriptions.Checked && !item.Dirty) continue;
+
+                // the description is a child row unless it is shown as its own row anyway
+                var occurrences = isColumn
+                    ? details.OccurrencesOf(item.Attribute, visible).Where(o => !(o.Kind == ItemKind.AttributeDescription && _btnShowDescriptions.Checked)).ToList()
+                    : new List<TranslationItem>();
+                if (!item.Matches(search) && !occurrences.Any(o => o.Matches(search))) continue;
+                if (_btnOnlyMissing.Checked && !item.IsMissingAny(_languages) && !item.Dirty
+                    && !occurrences.Any(o => o.CanEdit && (o.IsMissingAny(_languages) || o.Dirty))) continue;
+
+                var expanded = isColumn && _expanded.Contains(ExpandKey(item));
+                rows.Add(CreateDetailRow(grid, item, null, isColumn ? occurrences.Count : -1, expanded));
+                if (!expanded) continue;
+                foreach (var occurrence in occurrences)
+                {
+                    var child = CreateDetailRow(grid, occurrence, item);
+                    _childRows.Add(child);
+                    rows.Add(child);
+                }
+            }
+            return rows;
+        }
+
+        private static string ExpandKey(TranslationItem column) => column.Entity + "." + column.Attribute;
+
+        private HashSet<Occurrence> VisibleOccurrences =>
+            new HashSet<Occurrence>(Enum.GetValues(typeof(Occurrence)).Cast<Occurrence>()
+                .Where(o => !(_settings.HiddenOccurrences ?? new string[0]).Contains(o.ToString())));
+
+        /// <summary>Expands/collapses the column of a row (a child row toggles its parent).</summary>
+        private void ToggleExpand(DataGridViewRow row, bool? expand = null)
+        {
+            var details = CurrentDetails;
+            if (details == null || !(row.Tag is TranslationItem item)) return;
+            var column = item.Kind == ItemKind.AttributeDisplayName && !_childRows.Contains(row)
+                ? item
+                : details.FieldItems.FirstOrDefault(i => i.Kind == ItemKind.AttributeDisplayName && i.Attribute == item.Attribute);
+            if (column == null) return;
+            var key = ExpandKey(column);
+            var open = expand ?? !_expanded.Contains(key);
+            if (open) _expanded.Add(key); else _expanded.Remove(key);
+            FillGrid(ItemArea.Fields);
             UpdateExplain();
         }
 
-        private void UpdatePivotTitle(ItemArea area, int visibleRows)
+        private void SetAllExpanded(bool expand)
         {
             var details = CurrentDetails;
-            var dirty = details != null && details.ItemsFor(area).Any(i => i.Dirty);
-            _pivot.SetText((int)area, details == null ? AreaTitle(area) : $"{AreaTitle(area)} ({visibleRows}){(dirty ? " ●" : "")}");
+            if (details == null) return;
+            var visible = VisibleOccurrences;
+            foreach (var column in details.FieldItems.Where(i => i.Kind == ItemKind.AttributeDisplayName))
+            {
+                if (expand && details.OccurrencesOf(column.Attribute, visible).Count > 0) _expanded.Add(ExpandKey(column));
+                else if (!expand) _expanded.Remove(ExpandKey(column));
+            }
+            FillGrid(ItemArea.Fields);
+            UpdateExplain();
         }
 
-        private DataGridViewRow CreateDetailRow(DataGridView grid, TranslationItem item)
+        private void BuildExpandMenu()
+        {
+            _ddExpand.DropDownItems.Clear();
+            _ddExpand.DropDownItems.Add("Expand all columns", null, (s, e) => SetAllExpanded(true));
+            _ddExpand.DropDownItems.Add("Collapse all", null, (s, e) => SetAllExpanded(false));
+            _ddExpand.DropDownItems.Add(new ToolStripSeparator());
+            _ddExpand.DropDownItems.Add(new ToolStripMenuItem("Show under an expanded column:") { Enabled = false });
+            var hidden = _settings.HiddenOccurrences ?? new string[0];
+            foreach (var (kind, text) in new[]
+                     {
+                         (Occurrence.Forms, "Form labels (field label per form)"),
+                         (Occurrence.Choices, "Choice values (local and global)"),
+                         (Occurrence.Description, "Description (tooltip)"),
+                         (Occurrence.Relationship, "“Related” menu label (lookup columns)"),
+                         (Occurrence.Views, "Views using the column (info only)")
+                     })
+            {
+                var item = new ToolStripMenuItem(text) { CheckOnClick = true, Checked = !hidden.Contains(kind.ToString()), Tag = kind };
+                item.CheckedChanged += (s, e) =>
+                {
+                    _settings.HiddenOccurrences = _ddExpand.DropDownItems.OfType<ToolStripMenuItem>()
+                        .Where(i => i.Tag is Occurrence && !i.Checked).Select(i => i.Tag.ToString()).ToArray();
+                    _settings.Save(typeof(TranslationManagerPlugin));
+                    FillGrid(ItemArea.Fields);
+                    UpdateExplain();
+                };
+                _ddExpand.DropDownItems.Add(item);
+            }
+            UiTheme.ApplyMenu(_ddExpand);
+        }
+
+        private int TopLevelRows(DataGridView grid) =>
+            grid == _grids[ItemArea.Fields] ? grid.Rows.Cast<DataGridViewRow>().Count(r => !_childRows.Contains(r)) : grid.RowCount;
+
+        private void UpdatePivotTitle(ItemArea area)
+        {
+            var details = CurrentDetails;
+            var items = details == null ? new List<TranslationItem>()
+                : area == ItemArea.Fields ? details.FieldItems.Concat(details.RelationshipItems).ToList() : details.ItemsFor(area);
+            var dirty = items.Any(i => i.Dirty);
+            _pivot.SetText((int)area, details == null ? AreaTitle(area) : $"{AreaTitle(area)} ({TopLevelRows(_grids[area])}){(dirty ? " ●" : "")}");
+        }
+
+        private DataGridViewRow CreateDetailRow(DataGridView grid, TranslationItem item, TranslationItem parent = null, int occurrences = -1, bool expanded = false)
         {
             var row = new DataGridViewRow { Tag = item };
-            var values = new List<object> { item.Info1, item.Info2, item.Info3 };
-            values.AddRange(_languages.Select(l => (object)item.Get(l)));
-            row.CreateCells(grid, values.ToArray());
-            for (var i = 0; i < _languages.Count; i++) row.Cells[3 + i].ToolTipText = CellTooltip(item, _languages[i]);
+            row.CreateCells(grid);
+            void Set(string column, object value)
+            {
+                var index = grid.Columns.Contains(column) ? grid.Columns[column].Index : -1;
+                if (index >= 0) row.Cells[index].Value = value;
+            }
+
+            if (parent == null)
+            {
+                Set("info1", item.Info1);
+                Set("info2", item.Info2);
+                Set("info3", item.Info3);
+                if (occurrences > 0)
+                {
+                    Set(ExpandColumn, (expanded ? "▾ " : "▸ ") + occurrences);
+                    row.Cells[grid.Columns[ExpandColumn].Index].ToolTipText = expanded
+                        ? "Click to collapse (or press −)."
+                        : $"{occurrences} more place(s) – click to show and translate them here (or press +).";
+                }
+            }
+            else
+            {
+                var (where, what, detail) = ChildInfo(item);
+                Set("info1", "   ↳ " + where);
+                Set("info2", what);
+                Set("info3", detail);
+            }
+
+            foreach (var lcid in _languages)
+            {
+                var index = grid.Columns[LangColumnPrefix + lcid].Index;
+                row.Cells[index].Value = item.Get(lcid);
+                row.Cells[index].ToolTipText = CellTooltip(item, lcid);
+            }
             return row;
+        }
+
+        /// <summary>Texts for a child row under an expanded column.</summary>
+        private static (string where, string what, string detail) ChildInfo(TranslationItem item)
+        {
+            switch (item.Kind)
+            {
+                case ItemKind.FormCell:
+                    return ($"Form “{item.FormName}” ({item.FormType})", item.ElementKind == "Field" ? "Field label" : item.ElementKind + " label", "form only");
+                case ItemKind.OptionLabel:
+                case ItemKind.StateLabel:
+                case ItemKind.BooleanLabel:
+                    return ($"Choice value {item.Info2}", item.GlobalOptionSet != null ? "Global choice " + item.GlobalOptionSet : "Local choice",
+                        item.GlobalOptionSet != null ? "all tables!" : item.Kind == ItemKind.StateLabel ? "Status" : item.Kind == ItemKind.BooleanLabel ? "Yes/No" : "");
+                case ItemKind.AttributeDescription:
+                    return ("Description", "Tooltip", "");
+                case ItemKind.RelationshipLabel:
+                    return ($"“Related” menu on {item.ReferencedEntity}", item.RelationshipName, item.MenuBehavior);
+                case ItemKind.ViewUsage:
+                    return ($"View “{item.ViewName}”", item.ViewType, "info only");
+                default:
+                    return (item.Info1, item.Info2, item.Info3);
+            }
+        }
+
+        /// <summary>The same text can be shown in several rows/tabs – keep all of them in sync after an edit.</summary>
+        private void SyncItemCells(TranslationItem item)
+        {
+            var wasFilling = _filling;
+            _filling = true;
+            try
+            {
+                foreach (var grid in _grids.Values)
+                {
+                    foreach (DataGridViewRow row in grid.Rows)
+                    {
+                        if (!(row.Tag is TranslationItem shown) || (shown != item && shown.LinkedItem != item)) continue;
+                        foreach (var lcid in _languages)
+                        {
+                            var cell = row.Cells[grid.Columns[LangColumnPrefix + lcid].Index];
+                            if (cell.IsInEditMode) continue;
+                            var value = shown.Get(lcid);
+                            if (!Equals(cell.Value, value)) cell.Value = value;
+                            cell.ToolTipText = CellTooltip(shown, lcid);
+                        }
+                        grid.InvalidateRow(row.Index);
+                    }
+                }
+            }
+            finally
+            {
+                _filling = wasFilling;
+            }
         }
 
         private string CellTooltip(TranslationItem item, int lcid)
@@ -727,10 +958,28 @@ namespace D365Tools.TranslationManager
         {
             if (e.RowIndex < 0) return;
             var grid = (DataGridView)sender;
-            if (!(grid.Rows[e.RowIndex].Tag is TranslationItem item)) return;
+            var row = grid.Rows[e.RowIndex];
+            if (!(row.Tag is TranslationItem item)) return;
             var column = grid.Columns[e.ColumnIndex];
+            var isChild = _childRows.Contains(row);
             if (!(column.Tag is int lcid))
             {
+                if (column.Name == ExpandColumn)
+                {
+                    e.CellStyle.ForeColor = UiTheme.Accent;
+                    e.CellStyle.Font = UiTheme.Bold;
+                    e.CellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+                    if (isChild) e.CellStyle.BackColor = e.CellStyle.SelectionBackColor = UiTheme.SurfaceAlt;
+                    return;
+                }
+                if (isChild)
+                {
+                    // child row: "↳ where it appears", visually set apart from the columns
+                    e.CellStyle.BackColor = UiTheme.SurfaceAlt;
+                    e.CellStyle.SelectionBackColor = UiTheme.SelectedOf(UiTheme.SurfaceAlt);
+                    e.CellStyle.ForeColor = column.Name == "info3" && item.GlobalOptionSet != null ? UiTheme.WarnText : UiTheme.TextSecondary;
+                    return;
+                }
                 if (column.Name == "info1" && item.Area == ItemArea.Fields) e.CellStyle.Font = UiTheme.Mono;
                 else if (column.Name != "info1") e.CellStyle.ForeColor = UiTheme.TextSecondary;
                 if (item.Area == ItemArea.Options && item.GlobalOptionSet != null && column.Name == "info3") e.CellStyle.ForeColor = UiTheme.WarnText;
@@ -800,7 +1049,8 @@ namespace D365Tools.TranslationManager
             cell.ToolTipText = CellTooltip(item, lcid);
             grid.InvalidateRow(e.RowIndex);
 
-            UpdatePivotTitle(ActiveArea, grid.RowCount);
+            SyncItemCells(item); // same text shown elsewhere (e.g. form label under a column and in the Forms tab)
+            foreach (var area in Areas) UpdatePivotTitle(area);
             RefreshEntityListRow(item.Entity);
             UpdatePendingCount();
             UpdateExplain();
@@ -918,11 +1168,11 @@ namespace D365Tools.TranslationManager
                 foreach (DataGridViewRow row in grid.Rows)
                 {
                     if (!(row.Tag is TranslationItem item)) continue;
-                    for (var i = 0; i < _languages.Count && 3 + i < row.Cells.Count; i++)
-                        row.Cells[3 + i].ToolTipText = CellTooltip(item, _languages[i]);
+                    foreach (var lcid in _languages)
+                        row.Cells[grid.Columns[LangColumnPrefix + lcid].Index].ToolTipText = CellTooltip(item, lcid);
                 }
                 grid.Invalidate();
-                UpdatePivotTitle(area, grid.RowCount);
+                UpdatePivotTitle(area);
             }
             foreach (var entity in _details.Keys.ToList()) RefreshEntityListRow(entity);
             UpdateExplain();

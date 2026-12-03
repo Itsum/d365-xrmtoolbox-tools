@@ -56,12 +56,17 @@ where users see it, where it is stored – and warns about **global choices** (u
 | Tab | Texts | Saved with |
 |---|---|---|
 | Table | display name, plural name, description | `UpdateEntityRequest` |
-| Columns | display name, description (toggle “Descriptions”) | `UpdateAttributeRequest` |
+| Columns | display name, description (toggle “Descriptions”); “Related” menu label of lookups | `UpdateAttributeRequest`, `UpdateRelationshipRequest` |
 | Choices | choice / multi-select values, status reason, status, yes/no – local and global | `UpdateOptionValueRequest`, `UpdateStateValueRequest`, `UpdateAttributeRequest`, `UpdateOptionSetRequest` |
 | Forms | labels of tabs, sections and fields on main, quick create, quick view and card forms | `systemform.formxml` |
 
+**Column details:** in the Columns tab, click **▸** next to a column (or press +) to see everywhere it appears and translate it right there:
+form labels (per form, header/footer), its choice values, its description, the “Related” menu label of lookup columns, and the views that show it
+(info only – a view header is always the display name). The **Column details** menu expands/collapses all and chooses which of these are shown.
+Every row is the same text as in the other tabs – edit it in either place.
+
 Why it is fast: changes are batched (one request per table / column / choice value / form, `MergeLabels` so other languages stay untouched)
-and published **once** at the end for the affected components – in the background.
+and published **once** at the end for the affected components – in the background, while you keep working (cells being saved are blue).
 
 Filters: **Only missing** (pink = missing text in a selected language), search across all tabs.
 Grey cells are locked (`IsRenameable = false` or a non-customizable choice).

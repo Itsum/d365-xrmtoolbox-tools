@@ -18,7 +18,7 @@
     <readme>README.md</readme>
     <summary>Edit display names, descriptions, choice labels and form labels in all installed languages – fast, in the background.</summary>
     <description>Lists the labels of tables, columns, choices (local and global, status, yes/no) and forms (tabs, sections, fields) in the base language and any other installed language, lets you edit them inline and explains for each cell what you change, where it is stored and where it shows up (e.g. global choice used elsewhere, form label overriding the column name). Changes are batched and saved in the background, then only the affected components are published. Light and dark theme.</description>
-    <releaseNotes>Keep working while saving: editing labels and opening other tables stay available during a save; cells being saved are shown in blue, changes made meanwhile go with the next save. Typing is no longer interrupted when a save finishes. Status shows publishing progress.</releaseNotes>
+    <releaseNotes>Column details: expand a column (▸) to see and translate where else it appears – form labels, choice values, description, the “Related” menu label of lookups, and the views using it (info). “Column details” menu chooses what is shown. Keep working while saving: editing labels and opening other tables stay available during a save; cells being saved are shown in blue, changes made meanwhile go with the next save. Status shows publishing progress.</releaseNotes>
     <tags>XrmToolBox Dataverse Dynamics365 CRM Translation Translations Labels Localization Language</tags>
     <dependencies>
       <dependency id="XrmToolBox" version="1.2025.10.74" />

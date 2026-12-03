@@ -65,11 +65,12 @@ namespace D365Tools.Shared
         }
 
         /// <summary>Publishes only the given tables / global choices (instead of "Publish all").</summary>
-        public static void Publish(IOrganizationService service, IEnumerable<string> entities, IEnumerable<string> globalOptionSets = null)
+        public static void Publish(IOrganizationService service, IEnumerable<string> entities, IEnumerable<string> globalOptionSets = null, IEnumerable<string> relationships = null)
         {
             var entityList = entities?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? new List<string>();
             var optionSetList = globalOptionSets?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? new List<string>();
-            if (entityList.Count == 0 && optionSetList.Count == 0) return;
+            var relationshipList = relationships?.Distinct(StringComparer.OrdinalIgnoreCase).ToList() ?? new List<string>();
+            if (entityList.Count == 0 && optionSetList.Count == 0 && relationshipList.Count == 0) return;
 
             var xml = new StringBuilder("<importexportxml>");
             if (entityList.Count > 0)
@@ -83,6 +84,12 @@ namespace D365Tools.Shared
                 xml.Append("<optionsets>");
                 foreach (var o in optionSetList) xml.Append("<optionset>").Append(o).Append("</optionset>");
                 xml.Append("</optionsets>");
+            }
+            if (relationshipList.Count > 0)
+            {
+                xml.Append("<relationships>");
+                foreach (var r in relationshipList) xml.Append("<relationship>").Append(r).Append("</relationship>");
+                xml.Append("</relationships>");
             }
             xml.Append("</importexportxml>");
 

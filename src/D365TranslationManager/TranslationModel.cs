@@ -16,10 +16,15 @@ namespace D365Tools.TranslationManager
         BooleanLabel,
         FormTab,
         FormSection,
-        FormCell
+        FormCell,
+        RelationshipLabel,
+        ViewUsage
     }
 
     internal enum ItemArea { Entity = 0, Fields = 1, Options = 2, Forms = 3 }
+
+    /// <summary>Places where a column appears besides its own metadata (shown when a column is expanded).</summary>
+    internal enum Occurrence { Forms, Choices, Description, Relationship, Views }
 
     /// <summary>One translatable text (one grid row) with a value per language.</summary>
     internal sealed class TranslationItem
@@ -43,6 +48,18 @@ namespace D365Tools.TranslationManager
         public string ElementId;
         public string ElementName;
         public string ElementKind;
+
+        /// <summary>Lookup column: 1:N relationship whose "Related" menu label this is.</summary>
+        public string RelationshipName;
+        public string ReferencedEntity;
+        public string MenuBehavior;
+
+        /// <summary>View that contains the column (info only).</summary>
+        public string ViewName;
+        public string ViewType;
+
+        /// <summary>For <see cref="ItemKind.ViewUsage"/>: the column display name the view header shows.</summary>
+        public TranslationItem LinkedItem;
 
         public bool IsManaged;
         public bool CanEdit = true;
@@ -71,6 +88,8 @@ namespace D365Tools.TranslationManager
                         return ItemArea.Entity;
                     case ItemKind.AttributeDisplayName:
                     case ItemKind.AttributeDescription:
+                    case ItemKind.RelationshipLabel:
+                    case ItemKind.ViewUsage:
                         return ItemArea.Fields;
                     case ItemKind.OptionLabel:
                     case ItemKind.StateLabel:
@@ -82,14 +101,39 @@ namespace D365Tools.TranslationManager
             }
         }
 
-        public bool IsDescription => Kind == ItemKind.EntityDescription || Kind == ItemKind.AttributeDescription;
-        public bool AllowEmpty => IsDescription;
+        /// <summary>Which kind of place this is when shown under an expanded column.</summary>
+        public Occurrence? OccurrenceKind
+        {
+            get
+            {
+                switch (Kind)
+                {
+                    case ItemKind.FormCell: return Occurrence.Forms;
+                    case ItemKind.OptionLabel:
+                    case ItemKind.StateLabel:
+                    case ItemKind.BooleanLabel: return Occurrence.Choices;
+                    case ItemKind.AttributeDescription: return Occurrence.Description;
+                    case ItemKind.RelationshipLabel: return Occurrence.Relationship;
+                    case ItemKind.ViewUsage: return Occurrence.Views;
+                    default: return null;
+                }
+            }
+        }
 
-        public string Get(int lcid) => Current.TryGetValue(lcid, out var v) ? v : string.Empty;
+        public bool IsInfoOnly => Kind == ItemKind.ViewUsage;
+        public bool IsDescription => Kind == ItemKind.EntityDescription || Kind == ItemKind.AttributeDescription;
+        public bool AllowEmpty => IsDescription || Kind == ItemKind.RelationshipLabel;
+
+        public string Get(int lcid)
+        {
+            if (IsInfoOnly) return LinkedItem?.Get(lcid) ?? string.Empty;
+            return Current.TryGetValue(lcid, out var v) ? v : string.Empty;
+        }
+
         public string GetOriginal(int lcid) => Original.TryGetValue(lcid, out var v) ? v : string.Empty;
         public void Set(int lcid, string value) => Current[lcid] = value ?? string.Empty;
 
-        public bool IsDirty(int lcid) => !string.Equals(Get(lcid), GetOriginal(lcid), StringComparison.Ordinal);
+        public bool IsDirty(int lcid) => !IsInfoOnly && !string.Equals(Get(lcid), GetOriginal(lcid), StringComparison.Ordinal);
 
         /// <summary>This language is being written by a running save and was not edited again since.</summary>
         public bool IsSaving(int lcid) =>
@@ -116,8 +160,8 @@ namespace D365Tools.TranslationManager
         /// <summary>Missing translation: name is empty – for descriptions only if another visible language has one.</summary>
         public bool IsMissing(int lcid, IList<int> visibleLanguages)
         {
-            if (!string.IsNullOrWhiteSpace(Get(lcid))) return false;
-            if (!IsDescription) return true;
+            if (IsInfoOnly || !string.IsNullOrWhiteSpace(Get(lcid))) return false;
+            if (!AllowEmpty) return true;
             return visibleLanguages.Any(l => l != lcid && !string.IsNullOrWhiteSpace(Get(l)));
         }
 
@@ -126,7 +170,7 @@ namespace D365Tools.TranslationManager
         public bool Matches(string search)
         {
             if (string.IsNullOrWhiteSpace(search)) return true;
-            return new[] { Info1, Info2, Info3, Attribute, FormName, ElementName }.Concat(Current.Values)
+            return new[] { Info1, Info2, Info3, Attribute, FormName, ElementName, ViewName, RelationshipName }.Concat(Current.Values)
                 .Any(v => v != null && v.IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0);
         }
     }
@@ -139,8 +183,10 @@ namespace D365Tools.TranslationManager
         public readonly List<TranslationItem> FieldItems = new List<TranslationItem>();
         public readonly List<TranslationItem> OptionItems = new List<TranslationItem>();
         public readonly List<TranslationItem> FormItems = new List<TranslationItem>();
+        public readonly List<TranslationItem> RelationshipItems = new List<TranslationItem>();
+        public readonly List<TranslationItem> ViewItems = new List<TranslationItem>();
 
-        public IEnumerable<TranslationItem> All => EntityItems.Concat(FieldItems).Concat(OptionItems).Concat(FormItems);
+        public IEnumerable<TranslationItem> All => EntityItems.Concat(FieldItems).Concat(OptionItems).Concat(FormItems).Concat(RelationshipItems);
 
         public List<TranslationItem> ItemsFor(ItemArea area)
         {
@@ -151,6 +197,23 @@ namespace D365Tools.TranslationManager
                 case ItemArea.Options: return OptionItems;
                 default: return FormItems;
             }
+        }
+
+        /// <summary>Everything that belongs to a column besides its display name, filtered by the kinds the user wants to see.</summary>
+        public List<TranslationItem> OccurrencesOf(string attribute, ICollection<Occurrence> visible)
+        {
+            var list = new List<TranslationItem>();
+            if (visible.Contains(Occurrence.Description))
+                list.AddRange(FieldItems.Where(i => i.Kind == ItemKind.AttributeDescription && i.Attribute == attribute));
+            if (visible.Contains(Occurrence.Choices))
+                list.AddRange(OptionItems.Where(i => i.Attribute == attribute || i.UsedByAttributes.Contains(attribute)));
+            if (visible.Contains(Occurrence.Relationship))
+                list.AddRange(RelationshipItems.Where(i => i.Attribute == attribute));
+            if (visible.Contains(Occurrence.Forms))
+                list.AddRange(FormItems.Where(i => i.Kind == ItemKind.FormCell && i.Attribute == attribute));
+            if (visible.Contains(Occurrence.Views))
+                list.AddRange(ViewItems.Where(i => i.Attribute == attribute));
+            return list;
         }
     }
 

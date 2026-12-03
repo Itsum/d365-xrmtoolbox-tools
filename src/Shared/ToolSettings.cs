@@ -13,6 +13,9 @@ namespace D365Tools.Shared
         /// <summary>LCIDs of the language columns the user picked. Empty = base language + first additional language.</summary>
         public int[] Languages { get; set; } = new int[0];
 
+        /// <summary>Translation Manager: kinds of places NOT shown under an expanded column (e.g. "Views").</summary>
+        public string[] HiddenOccurrences { get; set; } = new string[0];
+
         public static ToolSettings Load(Type pluginType)
         {
             try

@@ -77,6 +77,20 @@ namespace D365Tools.TranslationManager
                         ? $"⚠ Global yes/no choice “{item.GlobalOptionSet}” – applies everywhere it is used (UpdateOptionSetRequest)."
                         : $"Stored in: the column metadata in {envName} (UpdateAttributeRequest).");
                     break;
+                case ItemKind.RelationshipLabel:
+                    title = $"“Related” menu label for lookup “{item.AttributeLabel}” ({item.Entity}.{item.Attribute}){lang}";
+                    lines.Add($"What: label of relationship {item.RelationshipName} in the “Related” tab of {item.ReferencedEntity} records (AssociatedMenuConfiguration.Label).");
+                    lines.Add(item.MenuBehavior == "uses this label"
+                        ? "Shown: yes – the relationship is set to use this label."
+                        : $"Shown: currently not – the relationship {item.MenuBehavior}. The label is still saved and used once the behaviour is set to “Use custom label”.");
+                    lines.Add($"Stored in: the relationship metadata in {envName} (UpdateRelationshipRequest); the relationship and {item.ReferencedEntity} are published.");
+                    break;
+                case ItemKind.ViewUsage:
+                    title = $"Column “{item.AttributeLabel}” in view “{item.ViewName}” ({item.ViewType})";
+                    lines.Add("What: this view shows the column. Views have no own column label – the header is the column's display name.");
+                    lines.Add("To change the header text, edit the display name in the column row above; it applies to all views at once.");
+                    lines.Add("Not editable here (info only). View names themselves are separate texts.");
+                    break;
                 case ItemKind.FormTab:
                 case ItemKind.FormSection:
                 case ItemKind.FormCell:
@@ -140,7 +154,7 @@ namespace D365Tools.TranslationManager
                 lines.Add("Forms: no form has its own label for this column – this display name is shown everywhere.");
                 return;
             }
-            lines.Add($"⚠ On {forms.Count} form(s) the column has its OWN label that wins there: {string.Join(", ", forms.Take(6))}{(forms.Count > 6 ? ", …" : "")}. Change those in the Forms tab.");
+            lines.Add($"⚠ On {forms.Count} form(s) the column has its OWN label that wins there: {string.Join(", ", forms.Take(6))}{(forms.Count > 6 ? ", …" : "")}. Expand the column (▸) to translate them right here.");
         }
     }
 }

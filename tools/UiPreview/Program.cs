@@ -65,6 +65,7 @@ namespace D365Tools.UiPreview
                     report.AddRange(Smoke("Translation Manager", () => new TranslationManagerControl()));
                     report.AddRange(SaveWhileWorkingAudit());
                     report.AddRange(SaveWhileWorkingTranslation());
+                    report.AddRange(ColumnDetails());
                 }
             }
             catch (Exception ex)
@@ -253,7 +254,16 @@ namespace D365Tools.UiPreview
             d.FormItems.Add(I(ItemKind.FormTab, L("Summary", "Zusammenfassung"), "Account (Main)", "Tab", "SUMMARY_TAB", x => { x.FormId = formId; x.FormName = "Account"; x.FormType = "Main"; x.ElementKind = "Tab"; x.ElementName = "SUMMARY_TAB"; }));
             d.FormItems.Add(I(ItemKind.FormCell, L("Account Name", "Firmenname"), "Account (Main)", "Field", "name", x => { x.FormId = formId; x.FormName = "Account"; x.FormType = "Main"; x.ElementKind = "Field"; x.ElementName = "name"; x.Attribute = "name"; }));
 
+            var quickCreate = Guid.NewGuid();
+            d.FormItems.Add(I(ItemKind.FormCell, L("Name", "Name"), "Account (Quick create)", "Field", "name", x => { x.FormId = quickCreate; x.FormName = "Account Quick Create"; x.FormType = "Quick create"; x.ElementKind = "Field"; x.ElementName = "name"; x.Attribute = "name"; }));
+            d.RelationshipItems.Add(I(ItemKind.RelationshipLabel, new Dictionary<int, string> { [1033] = "Primary contact for" }, "account_primary_contact", "“Related” menu on contact", "uses this label",
+                x => { x.Attribute = "primarycontactid"; x.AttributeLabel = "Primary Contact"; x.RelationshipName = "account_primary_contact"; x.ReferencedEntity = "contact"; x.MenuBehavior = "uses this label"; }));
+            var nameColumn = d.FieldItems.First(i => i.Attribute == "name");
+            foreach (var (view, type) in new[] { ("Active Accounts", "Public view"), ("Account Lookup View", "Lookup view") })
+                d.ViewItems.Add(new TranslationItem { Kind = ItemKind.ViewUsage, Entity = "account", Attribute = "name", AttributeLabel = "Account Name", ViewName = view, ViewType = type, LinkedItem = nameColumn, CanEdit = false, ReadOnlyReason = "Views have no own column label – the header shows the column's display name (edit it in the column row).", Info1 = view, Info2 = type });
+
             Field<Dictionary<string, EntityTranslations>>(c, "_details")["account"] = d;
+            Field<HashSet<string>>(c, "_expanded").Add("account.name");
 
             c.Tag = new Action(() =>
             {
@@ -408,6 +418,78 @@ namespace D365Tools.UiPreview
         }
 
         #endregion
+
+        private static IEnumerable<string> ColumnDetails()
+        {
+            const string name = "Translation Manager (column details)";
+            var results = new List<string>();
+            var c = (TranslationManagerControl)BuildTranslation();
+            try
+            {
+                using (var form = new Form { Width = 1500, Height = 880, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ShowInTaskbar = false })
+                {
+                    c.Dock = DockStyle.Fill;
+                    form.Controls.Add(c);
+                    form.Show();
+                    Application.DoEvents();
+                    ((Action)c.Tag)();
+
+                    var grids = Field<Dictionary<ItemArea, DataGridView>>(c, "_grids");
+                    var columns = grids[ItemArea.Fields];
+                    var details = Field<Dictionary<string, EntityTranslations>>(c, "_details")["account"];
+                    var settings = Field<ToolSettings>(c, "_settings");
+                    IEnumerable<TranslationItem> Shown() => columns.Rows.Cast<DataGridViewRow>().Select(r => (TranslationItem)r.Tag);
+
+                    var children = Shown().Where(i => i.Attribute == "name" && i.Kind != ItemKind.AttributeDisplayName).ToList();
+                    results.Add(Check(children.Count(i => i.Kind == ItemKind.FormCell) == 2 && children.Count(i => i.Kind == ItemKind.ViewUsage) == 2,
+                        name, $"expanded column shows its form labels and views ({children.Count} rows)"));
+
+                    var nameRow = columns.Rows.Cast<DataGridViewRow>().First(r => ((TranslationItem)r.Tag).Kind == ItemKind.AttributeDisplayName && ((TranslationItem)r.Tag).Attribute == "name");
+                    results.Add(Check(((string)nameRow.Cells["exp"].Value ?? "").StartsWith("▾"), name, $"expander shows “{nameRow.Cells["exp"].Value}”"));
+
+                    // translate a form label directly under the column
+                    var formRow = columns.Rows.Cast<DataGridViewRow>().First(r => ((TranslationItem)r.Tag).Kind == ItemKind.FormCell && ((TranslationItem)r.Tag).FormType == "Quick create");
+                    var formItem = (TranslationItem)formRow.Tag;
+                    columns.CurrentCell = formRow.Cells["lang_1031"];
+                    var began = columns.BeginEdit(false);
+                    columns.CancelEdit();
+                    formRow.Cells["lang_1031"].Value = "Firmenname";
+                    results.Add(Check(began && formItem.Get(1031) == "Firmenname" && formItem.IsDirty(1031), name, "form label can be translated under the column"));
+                    var formsTabRow = grids[ItemArea.Forms].Rows.Cast<DataGridViewRow>().First(r => r.Tag == formItem);
+                    results.Add(Check((string)formsTabRow.Cells["lang_1031"].Value == "Firmenname", name, "Forms tab shows the same new value"));
+
+                    // views are info only
+                    var viewRow = columns.Rows.Cast<DataGridViewRow>().First(r => ((TranslationItem)r.Tag).Kind == ItemKind.ViewUsage);
+                    columns.CurrentCell = viewRow.Cells["lang_1033"];
+                    var viewEditable = columns.BeginEdit(false);
+                    columns.CancelEdit();
+                    results.Add(Check(!viewEditable && (string)viewRow.Cells["lang_1033"].Value == "Company Name", name, "view rows are read-only and show the current display name"));
+
+                    // hide a kind (without touching the user's saved settings)
+                    settings.HiddenOccurrences = new[] { "Views" };
+                    Call(c, "FillGrid", ItemArea.Fields);
+                    results.Add(Check(!Shown().Any(i => i.Kind == ItemKind.ViewUsage) && Shown().Any(i => i.Kind == ItemKind.FormCell), name, "hiding “Views” removes only the view rows"));
+                    settings.HiddenOccurrences = new string[0];
+
+                    // expand the lookup → relationship label
+                    var lookupRow = columns.Rows.Cast<DataGridViewRow>().First(r => ((TranslationItem)r.Tag).Attribute == "primarycontactid");
+                    Call(c, "ToggleExpand", lookupRow, true);
+                    results.Add(Check(Shown().Any(i => i.Kind == ItemKind.RelationshipLabel), name, "lookup column shows its “Related” menu label"));
+
+                    // collapse all
+                    Call(c, "SetAllExpanded", false);
+                    results.Add(Check(Shown().All(i => i.Kind == ItemKind.AttributeDisplayName), name, "collapse all"));
+                    Call(c, "SetAllExpanded", true);
+                    results.Add(Check(Shown().Any(i => i.Kind == ItemKind.FormCell) && Shown().Any(i => i.Kind == ItemKind.OptionLabel), name, "expand all"));
+                }
+            }
+            catch (Exception ex)
+            {
+                var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                results.Add($"FAIL  {name}: {inner.GetType().Name}: {inner.Message}");
+            }
+            return results;
+        }
 
         #region Smoke test (Tool Library checklist items that need no Dataverse)
 

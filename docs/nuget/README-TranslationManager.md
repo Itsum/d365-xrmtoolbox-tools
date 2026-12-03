@@ -9,10 +9,11 @@ View and edit the labels of tables, columns, choices and forms in all installed 
 ## Features
 
 - Tabs for **Table** (display/plural name, description), **Columns** (display name, description), **Choices** (local and global, status, status reason, yes/no) and **Forms** (tabs, sections, fields)
+- **Column details**: expand a column (▸) to see and translate everywhere it appears – form labels, choice values, description, the “Related” menu label of lookups, and the views that use it (info)
 - Base language + first additional language by default, more via the **Languages** menu
 - Inline editing; an explanation box tells you which metadata property a cell is, where users see it and where it is stored – with warnings for global choices, form labels that override the column name, and managed components
 - Filter for missing translations, search across all tabs
-- **Save in the background**: changes are batched (one request per table/column/choice value/form, other languages untouched) and only the affected components are published once
+- **Save in the background** and keep working: changes are batched (one request per table/column/choice value/form, other languages untouched) and only the affected components are published once
 - Light and dark theme
 
 ## How to use

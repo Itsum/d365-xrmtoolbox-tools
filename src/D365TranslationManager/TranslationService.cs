@@ -52,7 +52,7 @@ namespace D365Tools.TranslationManager
             var em = ((RetrieveEntityResponse)service.Execute(new RetrieveEntityRequest
             {
                 LogicalName = entity,
-                EntityFilters = EntityFilters.Entity | EntityFilters.Attributes,
+                EntityFilters = EntityFilters.Entity | EntityFilters.Attributes | EntityFilters.Relationships,
                 RetrieveAsIfPublished = true
             })).EntityMetadata;
 
@@ -194,7 +194,94 @@ namespace D365Tools.TranslationManager
 
             // --- Forms ---
             LoadForms(service, result, entityManaged);
+
+            // --- "Related" menu labels of lookup columns (shown on the parent table) ---
+            var columns = result.FieldItems.Where(i => i.Kind == ItemKind.AttributeDisplayName)
+                .ToDictionary(i => i.Attribute, StringComparer.OrdinalIgnoreCase);
+            foreach (var rel in em.ManyToOneRelationships ?? new OneToManyRelationshipMetadata[0])
+            {
+                if (string.IsNullOrEmpty(rel.ReferencingAttribute) || !columns.TryGetValue(rel.ReferencingAttribute, out var column)) continue;
+                var menu = rel.AssociatedMenuConfiguration;
+                var item = NewItem(ItemKind.RelationshipLabel, menu?.Label);
+                item.Attribute = column.Attribute;
+                item.AttributeLabel = column.AttributeLabel;
+                item.AttributeType = column.AttributeType;
+                item.RelationshipName = rel.SchemaName;
+                item.ReferencedEntity = rel.ReferencedEntity;
+                item.MenuBehavior = menu?.Behavior == AssociatedMenuBehavior.UseLabel ? "uses this label"
+                    : menu?.Behavior == AssociatedMenuBehavior.DoNotDisplay ? "hidden"
+                    : "shows the plural name instead";
+                item.IsManaged = rel.IsManaged == true;
+                item.Info1 = rel.SchemaName;
+                item.Info2 = $"“Related” menu on {rel.ReferencedEntity}";
+                item.Info3 = item.MenuBehavior;
+                if (rel.IsCustomizable != null && !rel.IsCustomizable.Value)
+                {
+                    item.CanEdit = false;
+                    item.ReadOnlyReason = "The relationship is not customizable (IsCustomizable = false).";
+                }
+                result.RelationshipItems.Add(item);
+            }
+
+            // --- Views that show the column (info only – the header is the display name) ---
+            try { LoadViews(service, result, columns); }
+            catch { /* views are optional information */ }
             return result;
+        }
+
+        private static string QueryTypeName(int type)
+        {
+            switch (type)
+            {
+                case 0: return "Public view";
+                case 1: return "Advanced Find view";
+                case 2: return "Associated view";
+                case 4: return "Quick Find view";
+                case 64: return "Lookup view";
+                default: return "View type " + type;
+            }
+        }
+
+        private static void LoadViews(IOrganizationService service, EntityTranslations result, Dictionary<string, TranslationItem> columns)
+        {
+            var query = new QueryExpression("savedquery") { ColumnSet = new ColumnSet("name", "querytype", "layoutxml") };
+            query.Criteria.AddCondition("returnedtypecode", ConditionOperator.Equal, result.LogicalName);
+            query.AddOrder("name", OrderType.Ascending);
+
+            foreach (var view in service.RetrieveMultiple(query).Entities)
+            {
+                var layout = view.GetAttributeValue<string>("layoutxml");
+                if (string.IsNullOrWhiteSpace(layout)) continue;
+                XDocument doc;
+                try { doc = XDocument.Parse(layout); }
+                catch { continue; }
+
+                var viewName = view.GetAttributeValue<string>("name");
+                var viewType = QueryTypeName(view.GetAttributeValue<int>("querytype"));
+                var names = doc.Descendants("cell").Select(c => (string)c.Attribute("name"))
+                    .Where(n => !string.IsNullOrEmpty(n) && !n.Contains("."))
+                    .Distinct(StringComparer.OrdinalIgnoreCase);
+                foreach (var attribute in names)
+                {
+                    if (!columns.TryGetValue(attribute, out var column)) continue;
+                    result.ViewItems.Add(new TranslationItem
+                    {
+                        Kind = ItemKind.ViewUsage,
+                        Entity = result.LogicalName,
+                        EntityLabel = result.Label,
+                        Attribute = column.Attribute,
+                        AttributeLabel = column.AttributeLabel,
+                        AttributeType = column.AttributeType,
+                        ViewName = viewName,
+                        ViewType = viewType,
+                        LinkedItem = column,
+                        CanEdit = false,
+                        ReadOnlyReason = "Views have no own column label – the header shows the column's display name (edit it in the column row).",
+                        Info1 = viewName,
+                        Info2 = viewType
+                    });
+                }
+            }
         }
 
         private static void LoadForms(IOrganizationService service, EntityTranslations result, bool entityManaged)
@@ -287,6 +374,7 @@ namespace D365Tools.TranslationManager
             public List<TranslationItem> Items;
             public string PublishEntity;
             public string PublishOptionSet;
+            public string PublishRelationship;
             public Action<IOrganizationService> Execute;
         }
 
@@ -313,7 +401,21 @@ namespace D365Tools.TranslationManager
                 });
             }
 
-            var attributeItems = dirty.Where(i => i.Area == ItemArea.Fields || (i.Kind == ItemKind.BooleanLabel && i.GlobalOptionSet == null));
+            foreach (var item in dirty.Where(i => i.Kind == ItemKind.RelationshipLabel))
+            {
+                var current = item;
+                ops.Add(new SaveOperation
+                {
+                    Description = $"Relationship {current.RelationshipName}: “Related” menu label on {current.ReferencedEntity}",
+                    Items = new List<TranslationItem> { current },
+                    PublishEntity = current.ReferencedEntity,
+                    PublishRelationship = current.RelationshipName,
+                    Execute = svc => SaveRelationshipLabel(svc, current)
+                });
+            }
+
+            var attributeItems = dirty.Where(i => i.Kind == ItemKind.AttributeDisplayName || i.Kind == ItemKind.AttributeDescription
+                                                  || (i.Kind == ItemKind.BooleanLabel && i.GlobalOptionSet == null));
             foreach (var g in attributeItems.GroupBy(i => (i.Entity, i.Attribute)))
             {
                 var items = g.ToList();
@@ -372,6 +474,7 @@ namespace D365Tools.TranslationManager
         {
             var entities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var optionSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var relationships = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var op in operations)
             {
@@ -383,6 +486,7 @@ namespace D365Tools.TranslationManager
                     op.Execute(service);
                     if (op.PublishEntity != null) entities.Add(op.PublishEntity);
                     if (op.PublishOptionSet != null) optionSets.Add(op.PublishOptionSet);
+                    if (op.PublishRelationship != null) relationships.Add(op.PublishRelationship);
                     progress.Report(new SaveProgress(true, op.Description, () =>
                     {
                         foreach (var item in items)
@@ -416,8 +520,8 @@ namespace D365Tools.TranslationManager
             try
             {
                 progress.Report(SaveProgress.Status($"Publishing {string.Join(", ", entities.Concat(optionSets))} … (can take a few minutes – you can keep working)"));
-                MetadataHelper.Publish(service, entities, optionSets);
-                var what = entities.Concat(optionSets.Select(o => o + " (choice)"));
+                MetadataHelper.Publish(service, entities, optionSets, relationships);
+                var what = entities.Concat(optionSets.Select(o => o + " (choice)")).Concat(relationships.Select(r => r + " (relationship)"));
                 progress.Report(new SaveProgress(true, "Published: " + string.Join(", ", what)));
             }
             catch (Exception ex)
@@ -435,6 +539,20 @@ namespace D365Tools.TranslationManager
                 case ItemKind.BooleanLabel: return item.OptionValue == 1 ? "yes label" : "no label";
                 default: return item.Kind.ToString();
             }
+        }
+
+        private static void SaveRelationshipLabel(IOrganizationService service, TranslationItem item)
+        {
+            var relationship = (OneToManyRelationshipMetadata)((RetrieveRelationshipResponse)service.Execute(new RetrieveRelationshipRequest
+            {
+                Name = item.RelationshipName,
+                RetrieveAsIfPublished = true
+            })).RelationshipMetadata;
+
+            if (relationship.AssociatedMenuConfiguration == null)
+                relationship.AssociatedMenuConfiguration = new AssociatedMenuConfiguration();
+            relationship.AssociatedMenuConfiguration.Label = ApplyLabels(relationship.AssociatedMenuConfiguration.Label, item);
+            service.Execute(new UpdateRelationshipRequest { Relationship = relationship, MergeLabels = true });
         }
 
         private static Label ApplyLabels(Label label, TranslationItem item)
