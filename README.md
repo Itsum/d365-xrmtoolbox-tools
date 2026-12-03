@@ -7,7 +7,9 @@ Two [XrmToolBox](https://www.xrmtoolbox.com) tools for Dynamics 365 / Dataverse.
 | **D365 Audit Manager** | Shows organization, table and column auditing for several environments (e.g. DEV / TEST / PROD) side by side, highlights differences, lets you tick/untick or copy settings between environments, and saves in the background. |
 | **D365 Translation Manager** | Shows the labels of tables, columns, choices and forms in any installed language, lets you edit them inline, explains for every cell *what* you change and *where* it is stored, and saves in the background. |
 
-Both tools: display names in the **base language + first additional language** by default, more languages via the **Languages** menu (remembered per tool) · **light and dark theme** (Theme menu: Windows default / Light / Dark) · saving never freezes XrmToolBox · only what changed is published.
+Both tools: **solution-aware** (filter by a solution, add saved changes to an unmanaged solution) · **change log** export (CSV: what changed where, old → new) ·
+display names in the **base language + first additional language** by default, more languages via the **Languages** menu (remembered per tool) ·
+**light and dark theme** · saving runs in the background on its own connection – keep working, open other tables meanwhile · only what changed is published.
 
 ## D365 Audit Manager
 
@@ -34,6 +36,9 @@ Both tools: display names in the **base language + first additional language** b
 - **Only differences**, **Hide locked** (audit setting locked by a managed property), search boxes.
 - Select several rows + Space toggles them together in the current environment column.
 - The environment bar shows **organization-wide auditing**; if it is off you can enable it there. A column is only audited when organization **and** table **and** column auditing are on – tooltips point this out.
+- **Solution**: pick a solution (read from the main environment) to load only its tables/columns. With an unmanaged solution, saved changes in the main environment are added to it (table without subcomponents + changed columns) – so audit settings travel to TEST/PROD with the solution.
+- **Audit data** (per environment): organization audit settings (auditing on/off, log user access, retention period), **audit log size per table** (record counts; size in GB is in the admin center → Capacity), and the **audit history of a record** (who changed which column when, old → new; exportable).
+- **Change log**: everything saved in this session (environment, table, column, old → new, result, solution) as CSV.
 
 **Saving:** environments in parallel, sequential within one environment (Dataverse locks metadata changes).
 Per table/column: `RetrieveEntity`/`RetrieveAttribute` → set `IsAuditEnabled` → `UpdateEntity`/`UpdateAttribute`;
@@ -71,6 +76,22 @@ and published **once** at the end for the affected components – in the backgro
 Filters: **Only missing** (pink = missing text in a selected language), search across all tabs.
 Grey cells are locked (`IsRenameable = false` or a non-customizable choice).
 
+**Solution:** pick a solution to see only its tables, columns, choices, forms and relationships. With an unmanaged solution,
+saved changes are added to it (`AddSolutionComponent`: table without subcomponents + the changed column/choice/relationship/form).
+
+**Export / Import – translate with Excel or an AI:**
+1. *Export current table* or *Export all tables in the list* → **CSV** (opens in Excel) or **JSON** (for AI tools; contains short instructions).
+2. Translate/correct the texts – keep the `Key` column/field unchanged.
+3. *Import translations* → a preview lists every difference (table → type → where, current → new) with check boxes.
+   **Stage selected** turns them yellow so you can review them table → column → form, or **Stage selected and save** does it in one go (save + publish).
+
+**Copy to (DEV → TEST/PROD):** *+ Add environment*, then *→ TEST → Compare and copy the current table / all loaded tables*.
+The tool reads the same tables in the target, shows every saved text that differs (current in TEST → new from DEV) and writes the ticked ones there
+(in the background, then publishes). Texts are matched by a stable key (table, column, choice value, form/element id), which is the same in every
+environment the solution was deployed to.
+
+**Change log:** everything saved in this session (environment, table, type, where, language, old → new, result, solution) as CSV.
+
 Not covered: view names, sitemap titles, dashboards, business process flows, web resources.
 
 ## Install
@@ -88,9 +109,10 @@ dotnet build D365Tools.sln -c Release
 
 ```
 Directory.Build.props        repository URL, author, version – used by DLLs and NuGet packages
-src/Shared/                  shared code (metadata helpers, theme, languages, settings), compiled into both DLLs
+src/Shared/                  shared code (metadata, solutions, change log/CSV, theme, languages, dialogs), compiled into both DLLs
 src/D365AuditManager/        tool 1 (MultipleConnectionsPluginControlBase) + .nuspec
-src/D365TranslationManager/  tool 2 (PluginControlBase) + .nuspec
+src/D365TranslationManager/  tool 2 (MultipleConnectionsPluginControlBase – extra connections = “Copy to” targets) + .nuspec
+.github/workflows/publish.yml  GitHub release → build, check and publish both packages to nuget.org (trusted publishing)
 tools/UiPreview/             screenshots + smoke test without Dataverse (see TESTING.md)
 tools/generate-icons.ps1     tool logos (PluginIcons.cs + docs/icons/*.png)
 deploy.ps1                   build + copy into an XrmToolBox Plugins folder
@@ -105,16 +127,21 @@ The goal is generic tools that anyone can adapt to their own way of working: eve
 
 ### D365 Audit Manager
 
+- [x] **Solution-aware (ALM)** – filter by solution and add changes to an unmanaged solution instead of changing TEST/PROD directly.
+- [x] **Organization settings & audit log** – user access auditing, retention period, audit log size per table, audit history of a record.
+- [x] **Change log** – export of everything saved (old → new) for change management.
 - [ ] **Baseline export/import** – save the audit configuration as JSON/CSV, keep it in source control, compare any environment against it and apply it.
-- [ ] **Solution-aware (ALM)** – filter by solution and add changes to an unmanaged solution instead of changing TEST/PROD directly.
-- [ ] **Organization settings & audit log** – user access auditing, retention period, audit log size per table, audit history of a record.
 - [ ] **Bulk rules** – e.g. “all custom columns on”, “everything except system columns”, name patterns – across tables and environments.
 
 ### D365 Translation Manager
 
-- [ ] **Export/import for translators or AI** – export all labels as Excel, CSV or JSON, translate them with any AI or translator, import the result, then review the changes table → column → form one by one or apply all at once, and save and publish.
+- [x] **Export/import for translators or AI** – CSV (Excel) or JSON, then a preview to stage the changes one by one or all at once, save and publish.
+- [x] **Solution-aware** – filter by solution, add changes to an unmanaged solution.
+- [x] **Compare and copy between environments** – DEV → TEST/PROD with a preview of every different text.
+- [x] **Change log** – export of everything saved (old → new).
+- [ ] **Excel workbook (.xlsx) export/import** – one sheet per table (today: CSV that opens in Excel).
 - [ ] **More components** – view names, sitemap, dashboards, business process flow stages, app names, business rule messages, web resources (RESX).
-- [ ] **Search & replace + checks** – rename a term everywhere with preview, glossary, consistency and typo checks, compare labels between environments.
+- [ ] **Search & replace + checks** – rename a term everywhere with preview, glossary, consistency and typo checks.
 
 ### New tools (all with the multi-environment view)
 

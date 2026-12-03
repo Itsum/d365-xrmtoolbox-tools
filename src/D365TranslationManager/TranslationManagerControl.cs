@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
@@ -11,6 +12,7 @@ using Microsoft.Xrm.Sdk;
 using XrmToolBox.Extensibility;
 using XrmToolBox.Extensibility.Interfaces;
 using Label = System.Windows.Forms.Label;
+using SolutionInfo = D365Tools.Shared.SolutionInfo;
 
 namespace D365Tools.TranslationManager
 {
@@ -18,7 +20,7 @@ namespace D365Tools.TranslationManager
     /// Shows the labels of an environment (tables, columns, choices, forms) in any installed language,
     /// lets you edit them inline and saves everything in the background.
     /// </summary>
-    public class TranslationManagerControl : PluginControlBase, IGitHubPlugin, IHelpPlugin
+    public class TranslationManagerControl : MultipleConnectionsPluginControlBase, IGitHubPlugin, IHelpPlugin
     {
         private const string LangColumnPrefix = "lang_";
         private const string ExpandColumn = "exp";
@@ -43,10 +45,16 @@ namespace D365Tools.TranslationManager
         private ToolStripDropDownButton _ddExpand;
         private int _operations;
 
-        private ToolStrip _toolbar;
+        private ToolStrip _toolbar, _viewbar;
         private ToolStripTextBox _txtFilter;
         private ToolStripButton _btnLoad, _btnReloadEntity, _btnSave, _btnDiscard, _btnOnlyMissing, _btnShowDescriptions, _btnPublish;
-        private ToolStripDropDownButton _ddLanguages, _ddTheme;
+        private ToolStripDropDownButton _ddLanguages, _ddTheme, _ddSolution, _ddTransfer, _ddCopy;
+        private ToolStripButton _btnChangeLog;
+
+        private List<SolutionInfo> _solutions;
+        private SolutionScope _scope;
+        private bool _addToSolution = true;
+        private readonly ChangeLog _changeLog = new ChangeLog();
         private Label _lblEnvInfo;
         private DataGridView _gridEntities;
         private TextBox _txtEntitySearch, _txtDetailSearch;
@@ -136,25 +144,54 @@ namespace D365Tools.TranslationManager
             _btnDiscard.Alignment = ToolStripItemAlignment.Right;
             _btnPublish.Alignment = ToolStripItemAlignment.Right;
 
+            _ddSolution = new ToolStripDropDownButton("Solution: all") { ToolTipText = "Only show the tables, columns, choices, forms and relationships of one solution –\nand optionally add saved changes to it (unmanaged solutions)." };
+            _ddTransfer = new ToolStripDropDownButton("Export / Import") { ToolTipText = "Export labels as CSV (Excel) or JSON (AI tools), translate them, import them again with a preview." };
+            _ddTransfer.DropDownItems.Add("Export current table…", null, (s, e) => ExportLabels(false));
+            _ddTransfer.DropDownItems.Add("Export all tables in the list…", null, (s, e) => ExportLabels(true));
+            _ddTransfer.DropDownItems.Add(new ToolStripSeparator());
+            _ddTransfer.DropDownItems.Add("Import translations (CSV / JSON)…", null, (s, e) => ImportLabels());
+            _ddCopy = new ToolStripDropDownButton("Copy to") { ToolTipText = "Compare the labels with another environment (e.g. DEV → TEST/PROD) and copy the differences." };
+            _btnChangeLog = UiTheme.Button("Change log (0)", "Export everything saved in this session (old → new) as CSV", (s, e) => _changeLog.Export(this, "TranslationManager"));
+            _btnChangeLog.Enabled = false; // nothing to export until something was saved
+            _changeLog.Changed += (s, e) =>
+            {
+                _btnChangeLog.Text = $"Change log ({_changeLog.Entries.Count})";
+                _btnChangeLog.Enabled = true;
+            };
+
             _toolbar.Items.AddRange(new ToolStripItem[]
             {
-                _btnLoad,
+                _ddSolution,
+                new ToolStripSeparator(),
                 new ToolStripLabel("Tables:"),
                 _txtFilter,
-                new ToolStripSeparator(),
+                _btnLoad,
                 _btnReloadEntity,
                 new ToolStripSeparator(),
-                _btnOnlyMissing,
-                _btnShowDescriptions,
-                new ToolStripSeparator(),
-                _ddExpand,
-                _ddLanguages,
-                _ddTheme,
+                _ddTransfer,
+                _ddCopy,
+                _btnChangeLog,
                 _btnSave,
                 _btnDiscard,
                 _btnPublish
             });
             UiTheme.StyleToolStrip(_toolbar);
+
+            // second row: what is shown
+            _viewbar = new ToolStrip();
+            _viewbar.Items.AddRange(new ToolStripItem[]
+            {
+                _btnOnlyMissing,
+                _btnShowDescriptions,
+                new ToolStripSeparator(),
+                _ddExpand,
+                _ddLanguages,
+                _ddTheme
+            });
+            UiTheme.StyleToolStrip(_viewbar);
+            _viewbar.Padding = new Padding(8, 0, 8, 2);
+            RebuildSolutionMenu();
+            RebuildCopyMenu();
 
             // --- Environment info ---
             _lblEnvInfo = UiTheme.Role(new Label
@@ -242,6 +279,7 @@ namespace D365Tools.TranslationManager
 
             Controls.Add(_outerSplit);
             Controls.Add(_lblEnvInfo);
+            Controls.Add(_viewbar);
             Controls.Add(_toolbar);
             Controls.Add(_statusStrip);
 
@@ -425,7 +463,19 @@ namespace D365Tools.TranslationManager
         public override void UpdateConnection(IOrganizationService newService, ConnectionDetail detail, string actionName, object parameter)
         {
             base.UpdateConnection(newService, detail, actionName, parameter);
-            OnConnected(detail);
+            // additional connections are only targets for "Copy to" – the main connection is what you edit
+            if (actionName != "AdditionalOrganization") OnConnected(detail);
+        }
+
+        protected override void ConnectionDetailsUpdated(NotifyCollectionChangedEventArgs e)
+        {
+            RebuildCopyMenu();
+        }
+
+        /// <summary>Adds a target environment for "Copy to" (public: XrmToolBox re-invokes it by name after connecting).</summary>
+        public void AddEnvironment()
+        {
+            AddAdditionalOrganization();
         }
 
         private async void OnConnected(ConnectionDetail detail)
@@ -438,6 +488,10 @@ namespace D365Tools.TranslationManager
             _selected = null;
             _envLanguages = null;
             _languages = new List<int>();
+            _solutions = null;
+            _scope = null;
+            RebuildSolutionMenu();
+            RebuildCopyMenu();
             RebuildLanguageColumns();
             RebuildLanguageMenu();
             FillEntityGrid();
@@ -469,6 +523,19 @@ namespace D365Tools.TranslationManager
             FillEntityGrid();
             FillDetailGrids();
             ExecuteMethod(LoadEntities);
+
+            try
+            {
+                var solutions = await Task.Run(() => Solutions.Retrieve(svc));
+                if (svc != Service) return;
+                _solutions = solutions;
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("Could not read the solutions: " + MetadataHelper.ErrorText(ex));
+                _solutions = new List<SolutionInfo>();
+            }
+            RebuildSolutionMenu();
         }
 
         private void UpdateEnvInfo()
@@ -502,6 +569,7 @@ namespace D365Tools.TranslationManager
             }
             if (_busy || Service == null) return;
             var names = MetadataHelper.ParseNames(_txtFilter.Text);
+            if (names.Count == 0 && _scope != null) names = _scope.EntityNames.ToList();
             var svc = Service;
             _busy = true;
             UpdateCommandState();
@@ -587,7 +655,8 @@ namespace D365Tools.TranslationManager
             try
             {
                 var search = _txtEntitySearch.Text.Trim();
-                var rows = _entityList.Where(e => e.Matches(search)).Select(CreateEntityRow).ToArray();
+                var rows = _entityList.Where(e => e.Matches(search) && (_scope == null || _scope.ContainsEntity(e.LogicalName)))
+                    .Select(CreateEntityRow).ToArray();
                 UiHelpers.Refill(_gridEntities, rows);
                 _lblEntitiesTitle.Text = _entityList.Count == 0 ? "Tables" : $"Tables ({rows.Length} of {_entityList.Count})";
             }
@@ -699,7 +768,7 @@ namespace D365Tools.TranslationManager
                 var all = details?.ItemsFor(area) ?? new List<TranslationItem>();
                 var rows = area == ItemArea.Fields && details != null
                     ? ColumnRows(details, grid, search)
-                    : all.Where(i => i.Matches(search))
+                    : all.Where(i => i.Matches(search) && InScope(i))
                         .Where(i => !_btnOnlyMissing.Checked || i.IsMissingAny(_languages) || i.Dirty)
                         .Select(i => CreateDetailRow(grid, i))
                         .ToList();
@@ -721,11 +790,12 @@ namespace D365Tools.TranslationManager
             foreach (var item in details.FieldItems)
             {
                 var isColumn = item.Kind == ItemKind.AttributeDisplayName;
+                if (!InScope(item)) continue;
                 if (!isColumn && !_btnShowDescriptions.Checked && !item.Dirty) continue;
 
                 // the description is a child row unless it is shown as its own row anyway
                 var occurrences = isColumn
-                    ? details.OccurrencesOf(item.Attribute, visible).Where(o => !(o.Kind == ItemKind.AttributeDescription && _btnShowDescriptions.Checked)).ToList()
+                    ? details.OccurrencesOf(item.Attribute, visible).Where(o => !(o.Kind == ItemKind.AttributeDescription && _btnShowDescriptions.Checked) && InScope(o)).ToList()
                     : new List<TranslationItem>();
                 if (!item.Matches(search) && !occurrences.Any(o => o.Matches(search))) continue;
                 if (_btnOnlyMissing.Checked && !item.IsMissingAny(_languages) && !item.Dirty
@@ -1058,6 +1128,344 @@ namespace D365Tools.TranslationManager
 
         #endregion
 
+        #region Solutions, export/import, copy to other environments
+
+        private void RebuildSolutionMenu()
+        {
+            Menus.FillSolutionMenu(_ddSolution, _solutions, _scope?.Solution, _addToSolution, SelectSolution, add => _addToSolution = add);
+        }
+
+        private async void SelectSolution(SolutionInfo solution)
+        {
+            if (_saving)
+            {
+                SetStatus("The solution can be changed once the running save has finished.");
+                return;
+            }
+            if (solution == null)
+            {
+                _scope = null;
+                RebuildSolutionMenu();
+                ExecuteMethod(LoadEntities);
+                return;
+            }
+            var svc = Service;
+            try
+            {
+                SolutionScope scope;
+                using (BeginOperation($"Reading the components of “{solution.FriendlyName}” …"))
+                {
+                    scope = await Task.Run(() => Solutions.ResolveScope(svc, solution));
+                }
+                if (svc != Service) return;
+                _scope = scope;
+                _log.Info($"Solution “{solution.FriendlyName}”: {scope.Entities.Count} table(s), {scope.Attributes.Count} single column(s)"
+                          + (solution.IsManaged ? " – managed: filter only." : _addToSolution ? " – saved changes are added to it." : "."));
+                _txtFilter.Text = string.Empty;
+                RebuildSolutionMenu();
+                LoadEntities();
+            }
+            catch (Exception ex)
+            {
+                _log.Error($"Reading solution “{solution.FriendlyName}” failed: {MetadataHelper.ErrorText(ex)}");
+            }
+        }
+
+        /// <summary>Solution filter: is this text part of the selected solution?</summary>
+        private bool InScope(TranslationItem item)
+        {
+            if (_scope == null) return true;
+            switch (item.Kind)
+            {
+                case ItemKind.EntityDisplayName:
+                case ItemKind.EntityPluralName:
+                case ItemKind.EntityDescription:
+                    return _scope.ContainsEntity(item.Entity);
+                case ItemKind.FormTab:
+                case ItemKind.FormSection:
+                case ItemKind.FormCell:
+                    return _scope.ContainsComponent(item.Entity, item.FormId);
+                case ItemKind.RelationshipLabel:
+                    return _scope.ContainsComponent(item.Entity, item.ComponentId) || _scope.ContainsAttribute(item.Entity, item.Attribute);
+                case ItemKind.OptionLabel:
+                case ItemKind.StateLabel:
+                case ItemKind.BooleanLabel:
+                    return (item.GlobalOptionSet != null && _scope.ComponentIds.Contains(item.ComponentId))
+                           || item.UsedByAttributes.Any(a => _scope.ContainsAttribute(item.Entity, a));
+                default:
+                    return _scope.ContainsAttribute(item.Entity, item.Attribute);
+            }
+        }
+
+        private void RebuildCopyMenu()
+        {
+            _ddCopy.DropDownItems.Clear();
+            var add = new ToolStripMenuItem("+ Add environment…") { ToolTipText = "Connect another environment (e.g. TEST or PROD) to compare with and copy to." };
+            add.Click += (s, e) => ExecuteMethod(AddEnvironment);
+            _ddCopy.DropDownItems.Add(add);
+
+            var targets = AdditionalConnectionDetails.Where(d => ConnectionDetail == null || d.ConnectionId != ConnectionDetail.ConnectionId).ToList();
+            if (targets.Count > 0) _ddCopy.DropDownItems.Add(new ToolStripSeparator());
+            foreach (var target in targets)
+            {
+                var menu = new ToolStripMenuItem("→ " + target.ConnectionName);
+                menu.DropDownItems.Add("Compare and copy the current table…", null, (s, e) => CopyToEnvironment(target, false));
+                menu.DropDownItems.Add("Compare and copy all loaded tables…", null, (s, e) => CopyToEnvironment(target, true));
+                menu.DropDownItems.Add(new ToolStripSeparator());
+                menu.DropDownItems.Add("Remove this environment", null, (s, e) => RemoveAdditionalOrganization(target));
+                _ddCopy.DropDownItems.Add(menu);
+            }
+            UiTheme.ApplyMenu(_ddCopy);
+        }
+
+        private int PreferredLanguage => _languages.Count > 0 ? _languages[0] : _envLanguages?.Base ?? 1033;
+
+        private List<string> VisibleTables() =>
+            _gridEntities.Rows.Cast<DataGridViewRow>().Select(r => (r.Tag as EntityListItem)?.LogicalName).Where(n => n != null).ToList();
+
+        /// <summary>Reads the labels of tables that are not loaded yet (one after the other, in the background).</summary>
+        private async Task<bool> EnsureLoadedAsync(IList<string> tables)
+        {
+            var missing = tables.Where(t => !_details.ContainsKey(t)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (missing.Count == 0) return true;
+            var svc = Service;
+            var preferred = PreferredLanguage;
+            try
+            {
+                using (BeginOperation($"Reading labels of {missing.Count} table(s) …"))
+                {
+                    for (var i = 0; i < missing.Count; i++)
+                    {
+                        var name = missing[i];
+                        SetStatus($"Reading labels {i + 1}/{missing.Count}: {name} …");
+                        var details = await Task.Run(() => TranslationService.LoadEntity(svc, name, preferred));
+                        if (svc != Service) return false;
+                        _details[name] = details;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Reading labels failed: " + MetadataHelper.ErrorText(ex));
+                return false;
+            }
+        }
+
+        private async void ExportLabels(bool allTables)
+        {
+            if (Service == null)
+            {
+                ExecuteMethod(LoadEntities);
+                return;
+            }
+            var tables = allTables ? VisibleTables() : _selected != null ? new List<string> { _selected.LogicalName } : new List<string>();
+            if (tables.Count == 0)
+            {
+                MessageBox.Show(this, "Select a table first.", "Export", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (allTables && tables.Count > 20 && !Dialogs.Confirm(this,
+                    $"Export {tables.Count} tables? Each table is read from Dataverse first (about 1–3 s per table, in the background).", "Export", false)) return;
+
+            string path;
+            using (var dialog = new SaveFileDialog
+            {
+                Filter = "CSV for Excel (*.csv)|*.csv|JSON for AI tools (*.json)|*.json",
+                FileName = $"translations-{(tables.Count == 1 ? tables[0] : _scope?.Solution.UniqueName ?? "tables")}-{_env?.Name}-{DateTime.Now:yyyyMMdd}"
+            })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+            if (!await EnsureLoadedAsync(tables)) return;
+
+            var items = tables.Where(_details.ContainsKey).SelectMany(t => _details[t].Translatable).Where(InScope).ToList();
+            try
+            {
+                if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    TranslationTransfer.ExportJson(path, items, _languages, _env?.Name);
+                else
+                    TranslationTransfer.ExportCsv(path, items, _languages);
+                _log.Success($"Exported {items.Count} text(s) of {tables.Count} table(s) in {string.Join(", ", _languages.Select(Languages.Name))} to {path}");
+                SetStatus("Export done – translate the file (Excel or an AI tool), then use “Import translations”.");
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Export failed: " + MetadataHelper.ErrorText(ex));
+            }
+        }
+
+        private async void ImportLabels()
+        {
+            if (Service == null)
+            {
+                ExecuteMethod(LoadEntities);
+                return;
+            }
+            string path;
+            using (var dialog = new OpenFileDialog { Filter = "Translations (*.csv;*.json)|*.csv;*.json|All files (*.*)|*.*" })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+
+            List<ImportRow> rows;
+            try
+            {
+                rows = TranslationTransfer.Read(path);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Import", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            if (rows.Count == 0)
+            {
+                MessageBox.Show(this, "The file contains no rows.", "Import", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var tables = rows.Select(r => string.IsNullOrEmpty(r.Table) ? r.Key.Split('|')[0] : r.Table).Where(t => !string.IsNullOrEmpty(t)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (!await EnsureLoadedAsync(tables)) return;
+
+            var itemsByKey = _details.Values.SelectMany(d => d.Translatable).GroupBy(TranslationTransfer.KeyOf).ToDictionary(g => g.Key, g => g.First());
+            var installed = _envLanguages?.All.ToList() ?? _languages;
+            var changes = TranslationTransfer.Diff(rows, itemsByKey, installed, out var unknown, out var locked);
+            var notes = (unknown > 0 ? $" {unknown} row(s) not found in this environment." : "") + (locked > 0 ? $" {locked} locked text(s) skipped." : "");
+            if (changes.Count == 0)
+            {
+                MessageBox.Show(this, $"No differences – the file matches the current labels.{notes}", "Import", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var (selected, action) = ShowChangePreview($"Import – {System.IO.Path.GetFileName(path)}",
+                $"{changes.Count} text(s) in the file differ from the current labels.{notes} Untick what you do not want. " +
+                "Staged texts turn yellow – you can review them table → column → form, then save (or stage and save at once).",
+                changes, "Current", "From file", new[] { "Stage selected", "Stage selected and save" });
+            if (selected.Count == 0) return;
+
+            foreach (var change in selected)
+            {
+                change.Item.Set(change.Lcid, change.NewValue);
+                change.Item.Error = null;
+            }
+            var hidden = selected.Select(c => c.Lcid).Distinct().Where(l => !_languages.Contains(l)).ToList();
+            FillEntityGrid();
+            FillDetailGrids();
+            UpdatePendingCount();
+            _log.Success($"Import: {selected.Count} text(s) staged (yellow) from {System.IO.Path.GetFileName(path)}."
+                         + (hidden.Count > 0 ? $" Also staged in languages not shown: {string.Join(", ", hidden.Select(Languages.Name))}." : ""));
+            if (action == "Stage selected and save") SaveChanges();
+        }
+
+        /// <summary>Preview of label changes with check boxes; returns the ticked changes and the clicked action.</summary>
+        private (List<LabelChange> selected, string action) ShowChangePreview(string title, string info, List<LabelChange> changes,
+            string oldHeader, string newHeader, string[] actions)
+        {
+            using (var dialog = new GridDialog(title, info, new[] { "Table", "Type", "*Where", "Language", "*" + oldHeader, "*" + newHeader }, true))
+            {
+                foreach (var change in changes.OrderBy(c => c.Item.Entity).ThenBy(c => (int)c.Item.Area).ThenBy(c => TranslationTransfer.WhereText(c.Item)).ThenBy(c => c.Lcid))
+                {
+                    dialog.AddRow(change, true, change.Item.Entity, TranslationTransfer.TypeText(change.Item), TranslationTransfer.WhereText(change.Item),
+                        Languages.Name(change.Lcid), change.OldValue, change.NewValue);
+                }
+                for (var i = 0; i < actions.Length; i++) dialog.AddButton(actions[i], true, null, i == 0);
+                dialog.AddSelectionButtons();
+                if (dialog.ShowDialog(this) != DialogResult.OK || dialog.ChosenAction == null) return (new List<LabelChange>(), null);
+                return (dialog.CheckedTags.Cast<LabelChange>().ToList(), dialog.ChosenAction);
+            }
+        }
+
+        private async void CopyToEnvironment(ConnectionDetail target, bool allTables)
+        {
+            if (_saving || _busy)
+            {
+                SetStatus("Please wait until the running save/load has finished.");
+                return;
+            }
+            var tables = allTables
+                ? _details.Keys.Where(t => _scope == null || _scope.ContainsEntity(t)).ToList()
+                : _selected != null ? new List<string> { _selected.LogicalName } : new List<string>();
+            if (tables.Count == 0)
+            {
+                MessageBox.Show(this, "Select a table first (“all loaded tables” = every table you opened in this session).", "Copy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!await EnsureLoadedAsync(tables)) return;
+
+            IOrganizationService targetService = target.ServiceClient ?? target.GetCrmServiceClient(false);
+            if (targetService == null)
+            {
+                _log.Error($"No connection to {target.ConnectionName}.");
+                return;
+            }
+            var targetEnv = new DataverseEnvironment(target, targetService, false);
+            var languages = _languages.ToList();
+            var sources = tables.Select(t => _details[t]).ToList();
+            var unsaved = sources.Sum(s => s.All.Count(i => i.Dirty));
+            var preferred = PreferredLanguage;
+            var changes = new List<LabelChange>();
+            var problems = new List<string>();
+
+            using (BeginOperation($"Comparing {tables.Count} table(s) with {targetEnv.Name} …"))
+            {
+                await Task.Run(() =>
+                {
+                    var service = MetadataHelper.ForBackgroundWork(targetService, out var owned);
+                    try
+                    {
+                        foreach (var source in sources)
+                        {
+                            try
+                            {
+                                var other = TranslationService.LoadEntity(service, source.LogicalName, preferred);
+                                changes.AddRange(TranslationTransfer.Compare(source, other, languages));
+                            }
+                            catch (Exception ex)
+                            {
+                                problems.Add($"{source.LogicalName}: {MetadataHelper.ErrorText(ex)}");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        owned?.Dispose();
+                    }
+                });
+            }
+            foreach (var problem in problems) _log.Warn($"[{targetEnv.Name}] {problem}");
+            changes = changes.Where(c => InScope(c.Item)).ToList();
+            if (changes.Count == 0)
+            {
+                MessageBox.Show(this, $"No differences: {targetEnv.Name} already has the same saved texts in {string.Join(", ", languages.Select(Languages.Name))}.",
+                    "Copy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var info = $"{changes.Count} saved text(s) differ between {_env?.Name} and {targetEnv.Name} ({string.Join(", ", languages.Select(Languages.Name))}). " +
+                       $"Ticked texts are written to {targetEnv.Name}" + (_btnPublish.Checked ? " and published." : ".") +
+                       (unsaved > 0 ? $" Note: {unsaved} unsaved change(s) in {_env?.Name} are not copied – save them first." : "");
+            var (selected, _) = ShowChangePreview($"Copy {_env?.Name} → {targetEnv.Name}", info, changes,
+                $"Current ({targetEnv.Name})", $"New (from {_env?.Name})", new[] { $"Copy selected to {targetEnv.Name}" });
+            if (selected.Count == 0) return;
+
+            foreach (var change in selected) change.Item.Set(change.Lcid, change.NewValue);
+            var items = selected.Select(c => c.Item).Distinct().ToList();
+            var plan = TranslationService.BuildPlan(items);
+            if (!Dialogs.Confirm(this, $"Write {selected.Count} text(s) with {plan.Count} request(s) to “{targetEnv.Name}”" +
+                                       (_btnPublish.Checked ? " and publish the affected components?" : "?") +
+                                       (targetEnv.LooksLikeProduction ? "\n\n⚠ This looks like a PRODUCTION environment." : ""),
+                    "Copy to " + targetEnv.Name, targetEnv.LooksLikeProduction))
+            {
+                foreach (var item in items) item.Snapshot = null;
+                return;
+            }
+            await RunPlanAsync(targetService, targetEnv.Name, plan, items, _btnPublish.Checked, null, false);
+        }
+
+        #endregion
+
         #region Saving
 
         private IEnumerable<TranslationItem> AllDirty() => _details.Values.SelectMany(d => d.All).Where(i => i.Dirty);
@@ -1080,6 +1488,7 @@ namespace D365Tools.TranslationManager
             var forms = dirty.Where(i => i.Area == ItemArea.Forms).Select(i => i.FormId).Distinct().Count();
             var languages = dirty.SelectMany(i => i.DirtyLanguages).Distinct().Select(Languages.Name);
             var publish = _btnPublish.Checked;
+            var solution = SolutionForSave;
 
             var text = $"Save {dirty.Count} changed text(s) in “{_env.Name}”?\n\n" +
                        $"• Table names: {dirty.Count(i => i.Area == ItemArea.Entity)}\n" +
@@ -1092,6 +1501,7 @@ namespace D365Tools.TranslationManager
                        (managed > 0 ? $"\n\nNote: {managed} text(s) come from managed solutions → saved as an unmanaged customization (active layer)." : "") +
                        (_env.LooksLikeProduction ? "\n\n⚠ This looks like a PRODUCTION environment." : "") +
                        (publish ? "\n\nAfterwards only the affected components are published once." : "\n\nNothing will be published – changes show up only after publishing.") +
+                       (solution != null ? $"\n\nThe changed components are added to the solution “{_scope.Solution.FriendlyName}”." : "") +
                        "\n\nSaving runs in the background – you can keep working.";
             if (!Dialogs.Confirm(this, text, "Save labels", _env.LooksLikeProduction || globals.Count > 0))
             {
@@ -1101,9 +1511,19 @@ namespace D365Tools.TranslationManager
 
             // From here on you can keep working: the snapshots are what gets written,
             // anything you change meanwhile stays yellow and goes with the next save.
+            await RunPlanAsync(Service, _env.Name, plan, dirty, publish, solution, true);
+        }
+
+        private string SolutionForSave =>
+            _scope != null && !_scope.Solution.IsManaged && _addToSolution ? _scope.Solution.UniqueName : null;
+
+        /// <summary>Runs a save plan in the background – for the main environment or a "Copy to" target.</summary>
+        private async Task RunPlanAsync(IOrganizationService svc, string envName, List<TranslationService.SaveOperation> plan,
+            List<TranslationItem> dirty, bool publish, string solution, bool isMain)
+        {
             _saving = true;
             UpdateCommandState();
-            RefreshDetailVisuals();
+            if (isMain) RefreshDetailVisuals();
             var total = plan.Count + (publish ? 1 : 0);
             int done = 0, failed = 0;
             _progress.Style = ProgressBarStyle.Blocks;
@@ -1117,24 +1537,29 @@ namespace D365Tools.TranslationManager
                 if (!p.IsStep)
                 {
                     _lblStatus.Text = p.Message;
-                    _log.Info(p.Message);
+                    if (p.Success) _log.Info(p.Message); else _log.Error(p.Message);
                     return;
                 }
                 done++;
                 if (!p.Success) failed++;
                 _progress.Value = Math.Min(done, _progress.Maximum);
-                _lblStatus.Text = $"Saving {done}/{total} – {p.Message}  (you can keep working)";
-                if (p.Success) _log.Success(p.Message); else _log.Error(p.Message);
+                _lblStatus.Text = $"[{envName}] Saving {done}/{total} – {p.Message}  (you can keep working)";
+                if (p.Success) _log.Success($"[{envName}] {p.Message}"); else _log.Error($"[{envName}] {p.Message}");
                 UpdatePendingCount();
-                RefreshDetailVisuals();
+                if (isMain) RefreshDetailVisuals();
             });
 
-            var svc = Service;
             var sw = Stopwatch.StartNew();
-            _log.Info($"Saving {dirty.Count} text(s) with {plan.Count} request(s) in the background – you can keep working.");
+            _log.Info($"[{envName}] Saving {dirty.Count} text(s) with {plan.Count} request(s) in the background – you can keep working.");
             try
             {
-                await Task.Run(() => TranslationService.Execute(svc, plan, publish, progress));
+                await Task.Run(() =>
+                {
+                    // own connection: loading other tables meanwhile is not queued behind the save
+                    var saveService = MetadataHelper.ForBackgroundWork(svc, out var owned);
+                    try { TranslationService.Execute(saveService, plan, publish, progress, solution, (item, error) => LogChange(envName, item, error, solution)); }
+                    finally { owned?.Dispose(); }
+                });
             }
             catch (Exception ex)
             {
@@ -1146,16 +1571,38 @@ namespace D365Tools.TranslationManager
                 foreach (var item in dirty) item.Snapshot = null;
                 _saving = false;
                 _progress.Visible = false;
-                SyncEntityListLabels();
-                RefreshDetailVisuals();
+                if (isMain)
+                {
+                    SyncEntityListLabels();
+                    RefreshDetailVisuals();
+                }
                 UpdatePendingCount();
                 var remaining = AllDirty().Count();
                 var msg = failed == 0
-                    ? $"Done: {dirty.Count} text(s) saved in {sw.Elapsed.TotalSeconds:0} s."
-                    : $"Done with {failed} error(s) – see the log; affected cells are red.";
+                    ? $"[{envName}] Done: {dirty.Count} text(s) saved in {sw.Elapsed.TotalSeconds:0} s."
+                    : $"[{envName}] Done with {failed} error(s) – see the log" + (isMain ? "; affected cells are red." : ".");
                 if (remaining > 0) msg += $" {remaining} newer change(s) are staged – click Save again.";
                 SetStatus(msg);
                 if (failed == 0) _log.Success(msg); else _log.Error(msg);
+            }
+        }
+
+        private void LogChange(string envName, TranslationItem item, string error, string solution)
+        {
+            foreach (var pair in item.Snapshot ?? new Dictionary<int, string>())
+            {
+                _changeLog.Add(new ChangeLogEntry
+                {
+                    Environment = envName,
+                    Table = item.Entity,
+                    Component = TranslationTransfer.TypeText(item),
+                    Where = TranslationTransfer.WhereText(item),
+                    Language = Languages.Label(pair.Key),
+                    OldValue = item.GetOriginal(pair.Key),
+                    NewValue = pair.Value,
+                    Result = error == null ? "Saved" : "Error: " + error,
+                    Solution = solution
+                });
             }
         }
 
@@ -1242,6 +1689,9 @@ namespace D365Tools.TranslationManager
             _btnReloadEntity.Enabled = !_saving && _selected != null;
             _btnSave.Enabled = !_busy && !_saving && pending;
             _btnDiscard.Enabled = !_saving && pending;
+            _ddSolution.Enabled = !_saving;
+            _ddCopy.Enabled = !_saving && !_busy;
+            _ddTransfer.Enabled = !_busy;
         }
 
         public override void ClosingPlugin(PluginCloseInfo info)

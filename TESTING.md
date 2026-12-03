@@ -59,5 +59,11 @@ Use a **DEV/test environment** for anything that saves.
 | 11 | Languages | Languages → tick a third language | new column appears; restart XrmToolBox → selection kept |
 | 12 | Theme | Theme → Dark / Light / Windows default | whole tool switches; restart → kept |
 | 13 | Close with unsaved changes | change something, close the tab | one “Discard unsaved changes?” question |
+| 14 | Keep working while saving | Save, then immediately open another table / tick another column | the other table loads during the save; new changes stay yellow |
+| 15 | Solution filter + add to solution | Solution → an unmanaged test solution; change a label / audit flag → Save | only the solution's tables/columns are listed; the changed column is now in the solution (maker portal) |
+| 16 | Export / Import | Export current table as CSV, change a text in Excel, Import | preview shows exactly that text; “Stage selected” turns it yellow |
+| 17 | Copy to | Translation Manager: Copy to → + Add environment (TEST) → Compare and copy the current table | preview lists the differences; copied texts appear in TEST after publishing |
+| 18 | Audit data | Audit Manager: Audit data → DEV → Organization audit settings / Audit log size / Audit history of a record | values are shown; settings change only after confirming |
+| 19 | Change log | after saving: Change log → CSV | one row per change with old → new |
 
 Undo the test changes afterwards (tick back / restore the label → Save).

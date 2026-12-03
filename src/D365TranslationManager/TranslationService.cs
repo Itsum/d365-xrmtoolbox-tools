@@ -72,7 +72,10 @@ namespace D365Tools.TranslationManager
                     Entity = entity,
                     EntityLabel = entityLabel,
                     EntityIsManaged = entityManaged,
-                    IsManaged = entityManaged
+                    IsManaged = entityManaged,
+                    EntityId = em.MetadataId ?? Guid.Empty,
+                    ComponentType = Shared.ComponentType.Entity,
+                    ComponentId = em.MetadataId ?? Guid.Empty
                 };
                 item.Load(MetadataHelper.LabelsOf(label));
                 return item;
@@ -119,6 +122,8 @@ namespace D365Tools.TranslationManager
                     item.Info1 = attr.LogicalName;
                     item.Info2 = typeName;
                     item.Info3 = property;
+                    item.ComponentType = Shared.ComponentType.Attribute;
+                    item.ComponentId = attr.MetadataId ?? Guid.Empty;
                     if (!attrRenameable)
                     {
                         item.CanEdit = false;
@@ -153,6 +158,8 @@ namespace D365Tools.TranslationManager
                         item.UsedByAttributes.Add(attr.LogicalName);
                         item.Info2 = option.Value.Value.ToString();
                         item.Info3 = global != null ? "Global" : kind == ItemKind.StateLabel ? "Status" : typeName;
+                        item.ComponentType = global != null ? Shared.ComponentType.OptionSet : Shared.ComponentType.Attribute;
+                        item.ComponentId = (global != null ? os.MetadataId : attr.MetadataId) ?? Guid.Empty;
                         if (os.IsCustomizable != null && !os.IsCustomizable.Value)
                         {
                             item.CanEdit = false;
@@ -180,6 +187,8 @@ namespace D365Tools.TranslationManager
                         item.UsedByAttributes.Add(attr.LogicalName);
                         item.Info2 = value == 1 ? "1 (Yes)" : "0 (No)";
                         item.Info3 = global != null ? "Global yes/no" : "Yes/No";
+                        item.ComponentType = global != null ? Shared.ComponentType.OptionSet : Shared.ComponentType.Attribute;
+                        item.ComponentId = (global != null ? os.MetadataId : attr.MetadataId) ?? Guid.Empty;
                         result.OptionItems.Add(item);
                     }
                 }
@@ -193,7 +202,7 @@ namespace D365Tools.TranslationManager
             }
 
             // --- Forms ---
-            LoadForms(service, result, entityManaged);
+            LoadForms(service, result, entityManaged, em.MetadataId ?? Guid.Empty);
 
             // --- "Related" menu labels of lookup columns (shown on the parent table) ---
             var columns = result.FieldItems.Where(i => i.Kind == ItemKind.AttributeDisplayName)
@@ -215,6 +224,8 @@ namespace D365Tools.TranslationManager
                 item.Info1 = rel.SchemaName;
                 item.Info2 = $"“Related” menu on {rel.ReferencedEntity}";
                 item.Info3 = item.MenuBehavior;
+                item.ComponentType = Shared.ComponentType.Relationship;
+                item.ComponentId = rel.MetadataId ?? Guid.Empty;
                 if (rel.IsCustomizable != null && !rel.IsCustomizable.Value)
                 {
                     item.CanEdit = false;
@@ -284,7 +295,7 @@ namespace D365Tools.TranslationManager
             }
         }
 
-        private static void LoadForms(IOrganizationService service, EntityTranslations result, bool entityManaged)
+        private static void LoadForms(IOrganizationService service, EntityTranslations result, bool entityManaged, Guid entityId)
         {
             var query = new QueryExpression("systemform")
             {
@@ -328,7 +339,10 @@ namespace D365Tools.TranslationManager
                         Attribute = attribute,
                         Info1 = $"{formName} ({formType})",
                         Info2 = elementKind,
-                        Info3 = name
+                        Info3 = name,
+                        EntityId = entityId,
+                        ComponentType = Shared.ComponentType.SystemForm,
+                        ComponentId = form.Id
                     };
                     item.Load(GetFormLabels(element));
                     result.FormItems.Add(item);
@@ -470,11 +484,18 @@ namespace D365Tools.TranslationManager
             return ops;
         }
 
-        public static void Execute(IOrganizationService service, List<SaveOperation> operations, bool publish, IProgress<SaveProgress> progress)
+        /// <summary>
+        /// Runs the plan on a background thread. <paramref name="onItemDone"/> is called on the UI thread for every item
+        /// (error = null on success) BEFORE its saved values are updated – e.g. for the change log.
+        /// With <paramref name="solutionUniqueName"/> every changed component is added to that unmanaged solution.
+        /// </summary>
+        public static void Execute(IOrganizationService service, List<SaveOperation> operations, bool publish, IProgress<SaveProgress> progress,
+            string solutionUniqueName = null, Action<TranslationItem, string> onItemDone = null)
         {
             var entities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var optionSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var relationships = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var addedToSolution = new HashSet<(int, Guid)>();
 
             foreach (var op in operations)
             {
@@ -491,11 +512,13 @@ namespace D365Tools.TranslationManager
                     {
                         foreach (var item in items)
                         {
+                            onItemDone?.Invoke(item, null);
                             foreach (var pair in item.Snapshot ?? new Dictionary<int, string>()) item.Original[pair.Key] = pair.Value;
                             item.Error = null;
                             item.Snapshot = null;
                         }
                     }));
+                    if (solutionUniqueName != null) AddToSolution(service, solutionUniqueName, items, addedToSolution, progress);
                 }
                 catch (Exception ex)
                 {
@@ -504,6 +527,7 @@ namespace D365Tools.TranslationManager
                     {
                         foreach (var item in items)
                         {
+                            onItemDone?.Invoke(item, message);
                             item.Error = message;
                             item.Snapshot = null;
                         }
@@ -527,6 +551,46 @@ namespace D365Tools.TranslationManager
             catch (Exception ex)
             {
                 progress.Report(new SaveProgress(false, "Publishing failed: " + MetadataHelper.ErrorText(ex)));
+            }
+        }
+
+        /// <summary>Table shell first (without subcomponents), then the changed column/choice/relationship/form.</summary>
+        private static void AddToSolution(IOrganizationService service, string solution, IEnumerable<TranslationItem> items,
+            HashSet<(int, Guid)> added, IProgress<SaveProgress> progress)
+        {
+            foreach (var item in items)
+            {
+                var components = new List<(int type, Guid id)>();
+                if (item.ComponentType != Shared.ComponentType.OptionSet && item.ComponentType != Shared.ComponentType.Relationship)
+                    components.Add((Shared.ComponentType.Entity, item.EntityId));
+                if (item.ComponentType != Shared.ComponentType.Entity)
+                    components.Add((item.ComponentType, item.ComponentId));
+
+                foreach (var (type, id) in components)
+                {
+                    if (id == Guid.Empty || !added.Add((type, id))) continue;
+                    try
+                    {
+                        Solutions.AddComponent(service, solution, type, id);
+                    }
+                    catch (Exception ex)
+                    {
+                        progress.Report(new SaveProgress(false, $"Could not add {item.Entity} {ComponentName(type)} to solution {solution}: {MetadataHelper.ErrorText(ex)}", null, false));
+                    }
+                }
+            }
+        }
+
+        private static string ComponentName(int type)
+        {
+            switch (type)
+            {
+                case Shared.ComponentType.Entity: return "table";
+                case Shared.ComponentType.Attribute: return "column";
+                case Shared.ComponentType.OptionSet: return "choice";
+                case Shared.ComponentType.Relationship: return "relationship";
+                case Shared.ComponentType.SystemForm: return "form";
+                default: return "component";
             }
         }
 

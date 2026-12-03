@@ -47,6 +47,34 @@ namespace D365Tools.Shared
             return response.EntityMetadata.ToArray();
         }
 
+        /// <summary>
+        /// Separate connection for long background work (saving/publishing), so loading other tables
+        /// on the main connection is not queued behind it. Microsoft: one CrmServiceClient per thread – use Clone().
+        /// Falls back to the given service (e.g. other client types).
+        /// </summary>
+        public static IOrganizationService ForBackgroundWork(IOrganizationService service, out IDisposable owned)
+        {
+            owned = null;
+            if (service is Microsoft.Xrm.Tooling.Connector.CrmServiceClient client)
+            {
+                try
+                {
+                    var clone = client.Clone();
+                    if (clone != null && clone.IsReady)
+                    {
+                        owned = clone;
+                        return clone;
+                    }
+                    clone?.Dispose();
+                }
+                catch
+                {
+                    // cloning is an optimisation – use the main connection if it is not possible
+                }
+            }
+            return service;
+        }
+
         /// <summary>Base language (organization.languagecode) and installed languages.</summary>
         public static EnvLanguages RetrieveLanguages(IOrganizationService service)
         {

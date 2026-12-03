@@ -61,6 +61,11 @@ namespace D365Tools.TranslationManager
         /// <summary>For <see cref="ItemKind.ViewUsage"/>: the column display name the view header shows.</summary>
         public TranslationItem LinkedItem;
 
+        /// <summary>Solution component this text belongs to (for the solution filter and "add to solution").</summary>
+        public int ComponentType;
+        public Guid ComponentId;
+        public Guid EntityId;
+
         public bool IsManaged;
         public bool CanEdit = true;
         public string ReadOnlyReason;
@@ -187,6 +192,9 @@ namespace D365Tools.TranslationManager
         public readonly List<TranslationItem> ViewItems = new List<TranslationItem>();
 
         public IEnumerable<TranslationItem> All => EntityItems.Concat(FieldItems).Concat(OptionItems).Concat(FormItems).Concat(RelationshipItems);
+
+        /// <summary>Everything that can be translated (export, import, copy to another environment).</summary>
+        public IEnumerable<TranslationItem> Translatable => All.Where(i => !i.IsInfoOnly);
 
         public List<TranslationItem> ItemsFor(ItemArea area)
         {

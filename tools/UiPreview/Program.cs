@@ -12,6 +12,7 @@ using D365Tools.TranslationManager;
 using McTools.Xrm.Connection;
 using Microsoft.Xrm.Sdk;
 using XrmToolBox.Extensibility;
+using SolutionInfo = D365Tools.Shared.SolutionInfo;
 
 namespace D365Tools.UiPreview
 {
@@ -66,6 +67,7 @@ namespace D365Tools.UiPreview
                     report.AddRange(SaveWhileWorkingAudit());
                     report.AddRange(SaveWhileWorkingTranslation());
                     report.AddRange(ColumnDetails());
+                    report.AddRange(TransferAndScope(outDir));
                 }
             }
             catch (Exception ex)
@@ -320,6 +322,12 @@ namespace D365Tools.UiPreview
                     var envs = Field<List<DataverseEnvironment>>(c, "_envs");
                     var dev = envs[0];
                     var entities = Field<Dictionary<string, AuditEntityRow>>(c, "_entities");
+
+                    // unmanaged solution selected → changes in the main environment (DEV) are added to it
+                    var scope = new SolutionScope { Solution = new SolutionInfo { Id = Guid.NewGuid(), UniqueName = "contoso_core", FriendlyName = "Contoso Core" } };
+                    foreach (var table in entities.Keys) scope.Entities[table] = true;
+                    SetField(c, "_scope", scope);
+                    entities["salesorder"].Flag(dev).MetadataId = Guid.NewGuid();
                     var staged = ((System.Collections.IList)Call(c, "CollectChanges")).Count;
 
                     Call(c, "SaveChanges");
@@ -348,6 +356,9 @@ namespace D365Tools.UiPreview
                     var status = Field<ToolStripStatusLabel>(c, "_lblStatus").Text;
                     results.Add(Check(status.Contains("newer change"), name, $"status tells about the newer change: “{status}”"));
                     results.Add(Check(Field<ToolStripButton>(c, "_btnSave").Enabled, name, "Save is enabled again"));
+                    results.Add(Check(fake.Calls.Contains("AddSolutionComponent"), name, "changed table was added to the selected unmanaged solution"));
+                    var log = Field<ChangeLog>(c, "_changeLog");
+                    results.Add(Check(log.Entries.Count == staged && log.Entries.All(e => e.Result == "Saved"), name, $"change log has {log.Entries.Count} entries (old → new)"));
                 }
             }
             catch (Exception ex)
@@ -382,6 +393,13 @@ namespace D365Tools.UiPreview
                     var nameItem = details.FieldItems.First(i => i.Attribute == "name");
                     var numberItem = details.FieldItems.First(i => i.Attribute == "accountnumber");
 
+                    var scope = new SolutionScope { Solution = new SolutionInfo { Id = Guid.NewGuid(), UniqueName = "contoso_core", FriendlyName = "Contoso Core" } };
+                    scope.Entities["account"] = true;
+                    SetField(c, "_scope", scope);
+                    nameItem.EntityId = Guid.NewGuid();
+                    nameItem.ComponentType = ComponentType.Attribute;
+                    nameItem.ComponentId = Guid.NewGuid();
+
                     Call(c, "SaveChanges");
                     results.Add(Check(Field<bool>(c, "_saving"), name, "save runs in the background"));
                     results.Add(Check(nameItem.IsSaving(1033), name, "cell being saved is marked as “saving”"));
@@ -404,6 +422,9 @@ namespace D365Tools.UiPreview
                     var status = Field<ToolStripStatusLabel>(c, "_lblStatus").Text;
                     results.Add(Check(status.Contains("newer change"), name, $"status tells about the newer change: “{status}”"));
                     results.Add(Check(Field<ToolStripButton>(c, "_btnSave").Enabled, name, "Save is enabled again"));
+                    results.Add(Check(fake.Calls.Count(x => x == "AddSolutionComponent") == 2, name, "table + column were added to the selected unmanaged solution"));
+                    var log = Field<ChangeLog>(c, "_changeLog").Entries;
+                    results.Add(Check(log.Count == 1 && log[0].OldValue == "Account Name" && log[0].NewValue == "Company Name", name, "change log: “Account Name” → “Company Name”"));
                 }
             }
             catch (Exception ex)
@@ -418,6 +439,100 @@ namespace D365Tools.UiPreview
         }
 
         #endregion
+
+        /// <summary>Export → edit (Excel/AI) → import, environment compare, solution filter, dialogs.</summary>
+        private static IEnumerable<string> TransferAndScope(string outDir)
+        {
+            const string name = "Translation Manager (transfer)";
+            var results = new List<string>();
+            var c = (TranslationManagerControl)BuildTranslation();
+            try
+            {
+                using (var form = new Form { Width = 1500, Height = 880, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ShowInTaskbar = false })
+                {
+                    c.Dock = DockStyle.Fill;
+                    form.Controls.Add(c);
+                    form.Show();
+                    Application.DoEvents();
+                    ((Action)c.Tag)();
+
+                    var details = Field<Dictionary<string, EntityTranslations>>(c, "_details")["account"];
+                    var languages = new List<int> { 1033, 1031 };
+                    var items = details.Translatable.ToList();
+                    var byKey = items.GroupBy(TranslationTransfer.KeyOf).ToDictionary(g => g.Key, g => g.First());
+                    var number = details.FieldItems.First(i => i.Attribute == "accountnumber");
+                    var segment = details.FieldItems.First(i => i.Attribute == "contoso_segment");
+
+                    // CSV round trip as Excel would save it
+                    var csv = Path.Combine(outDir, "export-test.csv");
+                    TranslationTransfer.ExportCsv(csv, items, languages);
+                    var table = Csv.Read(csv);
+                    var germanColumn = table[0].FindIndex(h => h.Contains("(1031)"));
+                    var numberRow = table.First(r => r[0] == TranslationTransfer.KeyOf(number));
+                    numberRow[germanColumn] = "Kontonummer; neu";
+                    Csv.Write(csv, table[0], table.Skip(1));
+                    var csvChanges = TranslationTransfer.Diff(TranslationTransfer.Read(csv), byKey, languages, out var unknownCsv, out _);
+                    results.Add(Check(csvChanges.Count == 1 && csvChanges[0].Item == number && csvChanges[0].NewValue == "Kontonummer; neu" && unknownCsv == 0,
+                        name, $"CSV export → edit → import finds exactly the edited text ({csvChanges.Count} change)"));
+
+                    // JSON round trip as an AI tool would return it
+                    var json = Path.Combine(outDir, "export-test.json");
+                    TranslationTransfer.ExportJson(json, items, languages, "TEST");
+                    var root = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(json));
+                    var entry = root["items"].First(i => (string)i["key"] == TranslationTransfer.KeyOf(segment));
+                    entry["labels"]["1031"] = "Segment (DE)";
+                    File.WriteAllText(json, root.ToString());
+                    var jsonChanges = TranslationTransfer.Diff(TranslationTransfer.Read(json), byKey, languages, out _, out var locked);
+                    results.Add(Check(jsonChanges.Count == 1 && jsonChanges[0].Item == segment && jsonChanges[0].OldValue == "" && jsonChanges[0].NewValue == "Segment (DE)",
+                        name, "JSON export → AI fills a missing translation → import finds it"));
+
+                    // compare with another environment
+                    var target = new EntityTranslations { LogicalName = "account", Label = "Account" };
+                    var other = new TranslationItem { Kind = ItemKind.AttributeDisplayName, Entity = "account", Attribute = "accountnumber" };
+                    other.Load(L("Account Number", "Kontonummer alt"));
+                    target.FieldItems.Add(other);
+                    var diff = TranslationTransfer.Compare(details, target, languages);
+                    results.Add(Check(diff.Count == 1 && diff[0].Item == other && diff[0].Lcid == 1031 && diff[0].NewValue == "Firmennummer",
+                        name, "compare DEV → TEST finds the different German text"));
+
+                    // solution filter: only account.name is in the solution
+                    var scope = new SolutionScope { Solution = new SolutionInfo { Id = Guid.NewGuid(), UniqueName = "contoso_core", FriendlyName = "Contoso Core" } };
+                    scope.Entities["account"] = false;
+                    scope.Attributes.Add("account.name");
+                    SetField(c, "_scope", scope);
+                    Call(c, "FillDetailGrids");
+                    var columns = Field<Dictionary<ItemArea, DataGridView>>(c, "_grids")[ItemArea.Fields].Rows.Cast<DataGridViewRow>()
+                        .Select(r => (TranslationItem)r.Tag).Where(i => i.Kind == ItemKind.AttributeDisplayName).Select(i => i.Attribute).ToList();
+                    results.Add(Check(columns.SequenceEqual(new[] { "name" }), name, $"solution filter shows only the columns in the solution ({string.Join(", ", columns)})"));
+                    SetField(c, "_scope", null);
+
+                    // dialogs render
+                    using (var dialog = new GridDialog("Preview", "Info", new[] { "Table", "*Old", "*New" }, true))
+                    {
+                        dialog.AddRow(1, true, "account", "a", "b");
+                        dialog.AddButton("Apply", true, null, true);
+                        dialog.AddSelectionButtons();
+                        dialog.Show();
+                        Application.DoEvents();
+                        results.Add(Check(dialog.CheckedTags.Count() == 1, name, "preview dialog shows rows with check boxes"));
+                        dialog.Close();
+                    }
+                    using (var dialog = new OrgSettingsDialog("DEV", true, false, 365))
+                    {
+                        dialog.Show();
+                        Application.DoEvents();
+                        results.Add(Check(dialog.RetentionDays == 365 && dialog.AuditEnabled && !dialog.UserAccess, name, "organization settings dialog shows the current values"));
+                        dialog.Close();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                results.Add($"FAIL  {name}: {inner.GetType().Name}: {inner.Message}");
+            }
+            return results;
+        }
 
         private static IEnumerable<string> ColumnDetails()
         {
@@ -533,8 +648,8 @@ namespace D365Tools.UiPreview
                 });
                 if (control == null) return results;
 
-                var toolbar = Field<ToolStrip>(control, "_toolbar");
-                foreach (var item in toolbar.Items.Cast<ToolStripItem>().ToList())
+                var toolbarItems = new[] { "_toolbar", "_viewbar" }.Select(n => Field<ToolStrip>(control, n)).SelectMany(t => t.Items.Cast<ToolStripItem>()).ToList();
+                foreach (var item in toolbarItems)
                 {
                     switch (item)
                     {

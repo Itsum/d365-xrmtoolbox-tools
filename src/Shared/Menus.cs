@@ -73,6 +73,47 @@ namespace D365Tools.Shared
             UiTheme.ApplyMenu(menu);
         }
 
+        /// <summary>
+        /// "Solution" dropdown: no filter / one solution, plus the option to add saved changes to an unmanaged solution.
+        /// </summary>
+        public static void FillSolutionMenu(ToolStripDropDownButton menu, IList<SolutionInfo> solutions, SolutionInfo selected,
+            bool addToSolution, Action<SolutionInfo> onSelect, Action<bool> onAddToggle)
+        {
+            menu.DropDownItems.Clear();
+            menu.Text = selected == null ? "Solution: all" : "Solution: " + selected.FriendlyName;
+            if (solutions == null)
+            {
+                menu.DropDownItems.Add(new ToolStripMenuItem("Connect to load the solutions") { Enabled = false });
+                UiTheme.ApplyMenu(menu);
+                return;
+            }
+
+            var all = new ToolStripMenuItem("All tables (no solution filter)") { Checked = selected == null };
+            all.Click += (s, e) => onSelect(null);
+            menu.DropDownItems.Add(all);
+            menu.DropDownItems.Add(new ToolStripSeparator());
+            foreach (var solution in solutions)
+            {
+                var item = new ToolStripMenuItem(solution.ToString()) { Checked = selected?.Id == solution.Id, ToolTipText = $"Version {solution.Version}" };
+                var current = solution;
+                item.Click += (s, e) => onSelect(current);
+                menu.DropDownItems.Add(item);
+            }
+            menu.DropDownItems.Add(new ToolStripSeparator());
+            var add = new ToolStripMenuItem("Add saved changes to the selected solution")
+            {
+                CheckOnClick = true,
+                Checked = addToSolution && selected != null && !selected.IsManaged,
+                Enabled = selected != null && !selected.IsManaged,
+                ToolTipText = selected == null ? "Select an unmanaged solution first."
+                    : selected.IsManaged ? "Managed solutions cannot be changed – only used as a filter."
+                    : $"Changed tables/columns/choices/forms are added to “{selected.FriendlyName}” so you can move them with the solution."
+            };
+            add.CheckedChanged += (s, e) => onAddToggle(add.Checked);
+            menu.DropDownItems.Add(add);
+            UiTheme.ApplyMenu(menu);
+        }
+
         /// <summary>Keeps a dropdown open while check items are clicked.</summary>
         public static void KeepOpenOnCheck(ToolStripDropDownButton menu)
         {

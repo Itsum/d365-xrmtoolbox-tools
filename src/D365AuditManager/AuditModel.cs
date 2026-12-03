@@ -10,6 +10,9 @@ namespace D365Tools.AuditManager
     {
         public bool Exists;
         public bool CanChange;
+
+        /// <summary>MetadataId in this environment (for adding the component to a solution).</summary>
+        public Guid MetadataId;
         public bool Original;
         public bool Current;
         public string Error;
@@ -86,6 +89,9 @@ namespace D365Tools.AuditManager
         public Guid OrganizationId;
         public bool IsAuditEnabled;
         public bool IsUserAccessAuditEnabled;
+
+        /// <summary>organization.auditretentionperiodv2 in days (-1 = forever); null if not available.</summary>
+        public int? RetentionDays;
         public string Error;
     }
 
@@ -97,6 +103,10 @@ namespace D365Tools.AuditManager
         public AuditAttributeRow Attribute;
         public AuditFlag Flag;
         public bool NewValue;
+
+        /// <summary>Taken on the UI thread when the save starts (for "add to solution").</summary>
+        public Guid EntityMetadataId;
+        public Guid AttributeMetadataId;
 
         public string Display => Attribute == null
             ? $"{Entity.LogicalName} (table)"

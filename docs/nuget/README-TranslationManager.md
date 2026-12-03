@@ -10,6 +10,9 @@ View and edit the labels of tables, columns, choices and forms in all installed 
 
 - Tabs for **Table** (display/plural name, description), **Columns** (display name, description), **Choices** (local and global, status, status reason, yes/no) and **Forms** (tabs, sections, fields)
 - **Column details**: expand a column (▸) to see and translate everywhere it appears – form labels, choice values, description, the “Related” menu label of lookups, and the views that use it (info)
+- **Export / Import** as CSV (Excel) or JSON (AI tools) with a preview of every change before it is staged or saved
+- **Copy to** another environment: compare DEV → TEST/PROD and copy the different texts
+- **Solution-aware** – filter by a solution, add saved changes to an unmanaged solution; **change log** export (CSV)
 - Base language + first additional language by default, more via the **Languages** menu
 - Inline editing; an explanation box tells you which metadata property a cell is, where users see it and where it is stored – with warnings for global choices, form labels that override the column name, and managed components
 - Filter for missing translations, search across all tabs
