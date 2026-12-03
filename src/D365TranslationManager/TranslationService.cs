@@ -375,28 +375,35 @@ namespace D365Tools.TranslationManager
 
             foreach (var op in operations)
             {
+                // The worker only reads the snapshots; the model is updated in Apply on the UI thread,
+                // so the user can keep editing while this runs.
+                var items = op.Items;
                 try
                 {
                     op.Execute(service);
-                    foreach (var item in op.Items)
-                    {
-                        foreach (var pair in item.Snapshot) item.Original[pair.Key] = pair.Value;
-                        item.Error = null;
-                        item.Snapshot = null;
-                    }
                     if (op.PublishEntity != null) entities.Add(op.PublishEntity);
                     if (op.PublishOptionSet != null) optionSets.Add(op.PublishOptionSet);
-                    progress.Report(new SaveProgress(true, op.Description));
+                    progress.Report(new SaveProgress(true, op.Description, () =>
+                    {
+                        foreach (var item in items)
+                        {
+                            foreach (var pair in item.Snapshot ?? new Dictionary<int, string>()) item.Original[pair.Key] = pair.Value;
+                            item.Error = null;
+                            item.Snapshot = null;
+                        }
+                    }));
                 }
                 catch (Exception ex)
                 {
                     var message = MetadataHelper.ErrorText(ex);
-                    foreach (var item in op.Items)
+                    progress.Report(new SaveProgress(false, $"{op.Description}: {message}", () =>
                     {
-                        item.Error = message;
-                        item.Snapshot = null;
-                    }
-                    progress.Report(new SaveProgress(false, $"{op.Description}: {message}"));
+                        foreach (var item in items)
+                        {
+                            item.Error = message;
+                            item.Snapshot = null;
+                        }
+                    }));
                 }
             }
 
@@ -408,6 +415,7 @@ namespace D365Tools.TranslationManager
             }
             try
             {
+                progress.Report(SaveProgress.Status($"Publishing {string.Join(", ", entities.Concat(optionSets))} … (can take a few minutes – you can keep working)"));
                 MetadataHelper.Publish(service, entities, optionSets);
                 var what = entities.Concat(optionSets.Select(o => o + " (choice)"));
                 progress.Report(new SaveProgress(true, "Published: " + string.Join(", ", what)));

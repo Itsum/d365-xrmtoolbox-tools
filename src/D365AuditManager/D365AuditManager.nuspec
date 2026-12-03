@@ -18,7 +18,7 @@
     <readme>README.md</readme>
     <summary>Compare and change auditing of tables and columns across DEV/TEST/PROD side by side.</summary>
     <description>Shows organization, table and column auditing for several Dataverse / Dynamics 365 environments side by side, highlights differences, lets you tick/untick or copy settings from one environment to others, and saves in the background (environments in parallel) while publishing only what changed. Display names in the base language plus any installed language. Light and dark theme.</description>
-    <releaseNotes>First release.</releaseNotes>
+    <releaseNotes>Keep working while saving: ticking, filtering, aligning and opening other tables stay available during a save; cells being saved are shown in blue, changes made meanwhile go with the next save. Status shows publishing progress.</releaseNotes>
     <tags>XrmToolBox Dataverse Dynamics365 CRM Audit Auditing Compare Environments</tags>
     <dependencies>
       <dependency id="XrmToolBox" version="1.2025.10.74" />

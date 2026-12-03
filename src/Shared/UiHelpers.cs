@@ -16,16 +16,27 @@ namespace D365Tools.Shared
         }
     }
 
+    /// <summary>Progress of a background save. Model updates travel in <see cref="Apply"/> so they run on the UI thread.</summary>
     internal sealed class SaveProgress
     {
-        public SaveProgress(bool success, string message)
+        public SaveProgress(bool success, string message, Action apply = null, bool isStep = true)
         {
             Success = success;
             Message = message;
+            Apply = apply;
+            IsStep = isStep;
         }
 
         public bool Success { get; }
         public string Message { get; }
+
+        /// <summary>Updates the model (saved values, errors) – executed on the UI thread, never on the worker.</summary>
+        public Action Apply { get; }
+
+        /// <summary>False = status text only (e.g. "Publishing …"), does not advance the progress bar.</summary>
+        public bool IsStep { get; }
+
+        public static SaveProgress Status(string message) => new SaveProgress(true, message, null, false);
     }
 
     internal static class UiHelpers

@@ -10,6 +10,7 @@ using D365Tools.AuditManager;
 using D365Tools.Shared;
 using D365Tools.TranslationManager;
 using McTools.Xrm.Connection;
+using Microsoft.Xrm.Sdk;
 using XrmToolBox.Extensibility;
 
 namespace D365Tools.UiPreview
@@ -54,14 +55,16 @@ namespace D365Tools.UiPreview
                     foreach (var theme in new[] { ThemeMode.Light, ThemeMode.Dark })
                     {
                         var suffix = theme == ThemeMode.Dark ? "dark" : "light";
-                        Render(BuildAudit, theme, Path.Combine(outDir, $"audit-manager-{suffix}.png"));
-                        Render(BuildTranslation, theme, Path.Combine(outDir, $"translation-manager-{suffix}.png"));
+                        Render(() => BuildAudit(), theme, Path.Combine(outDir, $"audit-manager-{suffix}.png"));
+                        Render(() => BuildTranslation(), theme, Path.Combine(outDir, $"translation-manager-{suffix}.png"));
                     }
                 }
                 if (mode != "render")
                 {
                     report.AddRange(Smoke("Audit Manager", () => new AuditManagerControl()));
                     report.AddRange(Smoke("Translation Manager", () => new TranslationManagerControl()));
+                    report.AddRange(SaveWhileWorkingAudit());
+                    report.AddRange(SaveWhileWorkingTranslation());
                 }
             }
             catch (Exception ex)
@@ -91,14 +94,14 @@ namespace D365Tools.UiPreview
         private static object Call(object o, string name, params object[] args) =>
             o.GetType().GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance).Invoke(o, args);
 
-        private static DataverseEnvironment Env(string name, Color color, bool primary) =>
+        private static DataverseEnvironment Env(string name, Color color, bool primary, IOrganizationService service = null) =>
             new DataverseEnvironment(new ConnectionDetail(true)
             {
                 ConnectionName = name,
                 WebApplicationUrl = $"https://contoso-{name.ToLowerInvariant()}.crm4.dynamics.com/",
                 EnvironmentColor = color,
                 EnvironmentTextColor = Color.White
-            }, null, primary)
+            }, service, primary)
             {
                 Languages = new EnvLanguages { Base = 1033, Provisioned = new[] { 1033, 1031, 1036 } }
             };
@@ -129,12 +132,12 @@ namespace D365Tools.UiPreview
 
         #region Sample data
 
-        private static Control BuildAudit()
+        private static Control BuildAudit(IOrganizationService service = null)
         {
             var c = new AuditManagerControl();
-            var dev = Env("DEV", Color.FromArgb(16, 124, 16), true);
-            var test = Env("TEST", Color.FromArgb(202, 80, 16), false);
-            var prod = Env("PROD", Color.FromArgb(164, 38, 44), false);
+            var dev = Env("DEV", Color.FromArgb(16, 124, 16), true, service);
+            var test = Env("TEST", Color.FromArgb(202, 80, 16), false, service);
+            var prod = Env("PROD", Color.FromArgb(164, 38, 44), false, service);
             Field<List<DataverseEnvironment>>(c, "_envs").AddRange(new[] { dev, test, prod });
             SetField(c, "_languageInfo", dev.Languages);
             SetField(c, "_languages", new List<int> { 1033, 1031 });
@@ -201,10 +204,12 @@ namespace D365Tools.UiPreview
             return c;
         }
 
-        private static Control BuildTranslation()
+        private static Control BuildTranslation(IOrganizationService service = null)
         {
             var c = new TranslationManagerControl();
-            var env = Env("TEST", Color.FromArgb(202, 80, 16), true);
+            var env = Env("TEST", Color.FromArgb(202, 80, 16), true, service);
+            if (service != null)
+                typeof(PluginControlBase).GetProperty("Service").GetSetMethod(true).Invoke(c, new object[] { service });
             SetField(c, "_env", env);
             SetField(c, "_envLanguages", env.Languages);
             SetField(c, "_languages", new List<int> { 1033, 1031 });
@@ -266,6 +271,140 @@ namespace D365Tools.UiPreview
                 Field<LogPanel>(c, "_log").Info("account: 9 columns, 2 choice values, 1 forms with 2 labels (1.2 s).");
             });
             return c;
+        }
+
+        #endregion
+
+        #region Save while working (slow fake Dataverse)
+
+        private static bool WaitUntil(Func<bool> condition, int timeoutMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (!condition() && sw.ElapsedMilliseconds < timeoutMs)
+            {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(20);
+            }
+            return condition();
+        }
+
+        private static string Check(bool ok, string name, string what) => $"{(ok ? "PASS" : "FAIL")}  {name}: {what}";
+
+        private static IEnumerable<string> SaveWhileWorkingAudit()
+        {
+            const string name = "Audit Manager (save)";
+            var results = new List<string>();
+            var fake = new FakeOrganizationService(150);
+            var c = (AuditManagerControl)BuildAudit(fake);
+            Dialogs.ConfirmOverride = _ => true;
+            try
+            {
+                using (var form = new Form { Width = 1500, Height = 880, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ShowInTaskbar = false })
+                {
+                    c.Dock = DockStyle.Fill;
+                    form.Controls.Add(c);
+                    form.Show();
+                    Application.DoEvents();
+                    ((Action)c.Tag)();
+
+                    var envs = Field<List<DataverseEnvironment>>(c, "_envs");
+                    var dev = envs[0];
+                    var entities = Field<Dictionary<string, AuditEntityRow>>(c, "_entities");
+                    var staged = ((System.Collections.IList)Call(c, "CollectChanges")).Count;
+
+                    Call(c, "SaveChanges");
+                    results.Add(Check(Field<bool>(c, "_saving"), name, $"save of {staged} change(s) runs in the background"));
+                    results.Add(Check(entities["salesorder"].Flag(dev).IsSaving, name, "cells being saved are marked as “saving”"));
+
+                    var grid = Field<DataGridView>(c, "_gridFields");
+                    var row = grid.Rows.Cast<DataGridViewRow>().First(r => ((AuditRowBase)r.Tag).LogicalName == "industrycode");
+                    var cell = row.Cells[grid.Columns["env_0"].Index];
+                    grid.CurrentCell = cell;
+                    var began = grid.BeginEdit(false);
+                    grid.CancelEdit();
+                    results.Add(Check(began && Field<bool>(c, "_saving"), name, "a checkbox can be edited while saving"));
+                    cell.Value = true;
+                    var industry = entities["account"].Attributes["industrycode"].Flag(dev);
+                    results.Add(Check(industry.Current && industry.IsDirty, name, "the edit made during the save is staged"));
+
+                    var finished = WaitUntil(() => !Field<bool>(c, "_saving"), 30000);
+                    results.Add(Check(finished, name, "save finishes"));
+                    var account = entities["account"];
+                    var prod = envs[2];
+                    results.Add(Check(entities["salesorder"].Flag(dev).Original && !entities["salesorder"].Flag(dev).IsDirty, name, "saved table flag is now the saved value"));
+                    results.Add(Check(account.Attributes["emailaddress1"].Flag(prod).Original && account.Attributes["creditlimit"].Flag(prod).Error == null, name, "saved column flags updated, old error cleared"));
+                    results.Add(Check(industry.IsDirty && industry.SavingValue == null, name, "change made during the save is still staged for the next save"));
+                    results.Add(Check(fake.Calls.Contains("PublishXml"), name, "affected tables were published"));
+                    var status = Field<ToolStripStatusLabel>(c, "_lblStatus").Text;
+                    results.Add(Check(status.Contains("newer change"), name, $"status tells about the newer change: “{status}”"));
+                    results.Add(Check(Field<ToolStripButton>(c, "_btnSave").Enabled, name, "Save is enabled again"));
+                }
+            }
+            catch (Exception ex)
+            {
+                results.Add($"FAIL  {name}: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                Dialogs.ConfirmOverride = null;
+            }
+            return results;
+        }
+
+        private static IEnumerable<string> SaveWhileWorkingTranslation()
+        {
+            const string name = "Translation Manager (save)";
+            var results = new List<string>();
+            var fake = new FakeOrganizationService(200);
+            var c = (TranslationManagerControl)BuildTranslation(fake);
+            Dialogs.ConfirmOverride = _ => true;
+            try
+            {
+                using (var form = new Form { Width = 1500, Height = 880, StartPosition = FormStartPosition.Manual, Location = new Point(-3000, -3000), ShowInTaskbar = false })
+                {
+                    c.Dock = DockStyle.Fill;
+                    form.Controls.Add(c);
+                    form.Show();
+                    Application.DoEvents();
+                    ((Action)c.Tag)();
+
+                    var details = Field<Dictionary<string, EntityTranslations>>(c, "_details")["account"];
+                    var nameItem = details.FieldItems.First(i => i.Attribute == "name");
+                    var numberItem = details.FieldItems.First(i => i.Attribute == "accountnumber");
+
+                    Call(c, "SaveChanges");
+                    results.Add(Check(Field<bool>(c, "_saving"), name, "save runs in the background"));
+                    results.Add(Check(nameItem.IsSaving(1033), name, "cell being saved is marked as “saving”"));
+
+                    var grid = Field<Dictionary<ItemArea, DataGridView>>(c, "_grids")[ItemArea.Fields];
+                    var row = grid.Rows.Cast<DataGridViewRow>().First(r => ((TranslationItem)r.Tag).Attribute == "accountnumber");
+                    var cell = row.Cells["lang_1031"];
+                    grid.CurrentCell = cell;
+                    var began = grid.BeginEdit(false);
+                    grid.CancelEdit();
+                    results.Add(Check(began && Field<bool>(c, "_saving"), name, "a text cell can be edited while saving"));
+                    cell.Value = "Kontonummer";
+                    results.Add(Check(numberItem.Get(1031) == "Kontonummer" && numberItem.IsDirty(1031), name, "the edit made during the save is staged"));
+
+                    var finished = WaitUntil(() => !Field<bool>(c, "_saving"), 30000);
+                    results.Add(Check(finished, name, "save finishes"));
+                    results.Add(Check(nameItem.GetOriginal(1033) == "Company Name" && !nameItem.Dirty && nameItem.Snapshot == null, name, "saved label is now the saved value"));
+                    results.Add(Check(numberItem.IsDirty(1031) && numberItem.GetOriginal(1031) == "Firmennummer", name, "change made during the save is still staged for the next save"));
+                    results.Add(Check(fake.Calls.Contains("UpdateAttribute") && fake.Calls.Contains("PublishXml"), name, "column updated and published"));
+                    var status = Field<ToolStripStatusLabel>(c, "_lblStatus").Text;
+                    results.Add(Check(status.Contains("newer change"), name, $"status tells about the newer change: “{status}”"));
+                    results.Add(Check(Field<ToolStripButton>(c, "_btnSave").Enabled, name, "Save is enabled again"));
+                }
+            }
+            catch (Exception ex)
+            {
+                results.Add($"FAIL  {name}: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                Dialogs.ConfirmOverride = null;
+            }
+            return results;
         }
 
         #endregion

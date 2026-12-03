@@ -14,7 +14,13 @@ namespace D365Tools.AuditManager
         public bool Current;
         public string Error;
 
+        /// <summary>Value currently being written by a running save (null = not saving).</summary>
+        public bool? SavingValue;
+
         public bool IsDirty => Exists && Current != Original;
+
+        /// <summary>Being saved and not changed again since the save started.</summary>
+        public bool IsSaving => SavingValue.HasValue && SavingValue.Value == Current;
 
         public static AuditFlag Missing() => new AuditFlag { Exists = false };
     }

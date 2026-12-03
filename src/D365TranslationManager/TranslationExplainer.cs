@@ -108,9 +108,11 @@ namespace D365Tools.TranslationManager
 
             if (lcid != 0)
             {
-                lines.Add(item.IsDirty(lcid)
-                    ? $"Staged: “{item.GetOriginal(lcid)}” → “{item.Get(lcid)}” (yellow, not saved yet)."
-                    : $"Currently saved: “{item.Get(lcid)}”.");
+                lines.Add(item.IsSaving(lcid)
+                    ? $"Saving now: “{item.GetOriginal(lcid)}” → “{item.Get(lcid)}” (blue – you can keep working)."
+                    : item.IsDirty(lcid)
+                        ? $"Staged: “{item.GetOriginal(lcid)}” → “{item.Get(lcid)}” (yellow, not saved yet)."
+                        : $"Currently saved: “{item.Get(lcid)}”.");
             }
             else
             {

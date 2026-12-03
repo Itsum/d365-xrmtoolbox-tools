@@ -31,7 +31,7 @@ namespace D365Tools.Shared
     {
         public Color Accent, Surface, SurfaceAlt, HeaderBack, Border, Input, TextPrimary, TextSecondary, TextDisabled;
         public Color OnBack, OnText, PendingBack, MissingBack, MissingTranslationBack, ErrorBack, ErrorText, WarnText, WarnBack;
-        public Color SelectionBack, ExplainBack, PrimaryText;
+        public Color SelectionBack, ExplainBack, PrimaryText, SavingBack;
     }
 
     /// <summary>Light/dark colours, fonts and styling helpers shared by both tools.</summary>
@@ -59,7 +59,8 @@ namespace D365Tools.Shared
             WarnBack = Color.FromArgb(253, 236, 222),
             SelectionBack = Color.FromArgb(222, 236, 249),
             ExplainBack = Color.FromArgb(239, 246, 252),
-            PrimaryText = Color.White
+            PrimaryText = Color.White,
+            SavingBack = Color.FromArgb(226, 230, 250)
         };
 
         private static readonly Palette DarkPalette = new Palette
@@ -84,7 +85,8 @@ namespace D365Tools.Shared
             WarnBack = Color.FromArgb(70, 45, 20),
             SelectionBack = Color.FromArgb(38, 79, 120),
             ExplainBack = Color.FromArgb(27, 42, 56),
-            PrimaryText = Color.White
+            PrimaryText = Color.White,
+            SavingBack = Color.FromArgb(44, 50, 88)
         };
 
         private static Palette _p = LightPalette;
@@ -116,6 +118,9 @@ namespace D365Tools.Shared
         public static Color WarnBack => _p.WarnBack;
         public static Color SelectionBack => _p.SelectionBack;
         public static Color ExplainBack => _p.ExplainBack;
+
+        /// <summary>Cell is being written right now (background save).</summary>
+        public static Color SavingBack => _p.SavingBack;
 
         public static readonly Font Regular = new Font("Segoe UI", 9F);
         public static readonly Font Bold = new Font("Segoe UI Semibold", 9F);

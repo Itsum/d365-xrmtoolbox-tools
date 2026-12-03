@@ -471,6 +471,11 @@ namespace D365Tools.AuditManager
         /// <summary>Called by "+ Add environment" (public: XrmToolBox re-invokes it by name after connecting).</summary>
         public void AddEnvironment()
         {
+            if (_saving)
+            {
+                SetStatus("Environments can be added once the running save has finished.");
+                return;
+            }
             AddAdditionalOrganization();
         }
 
@@ -551,7 +556,12 @@ namespace D365Tools.AuditManager
         /// <summary>Loads tables from all environments (public: XrmToolBox re-invokes it by name after connecting).</summary>
         public async void LoadEntities()
         {
-            if (_busy || _saving) return;
+            if (_saving)
+            {
+                SetStatus("Reloading is possible once the running save has finished – you can keep editing meanwhile.");
+                return;
+            }
+            if (_busy) return;
             if (_envs.Count == 0) RebuildEnvironments();
             if (_envs.Count == 0) return;
             if (CollectChanges().Count > 0 && MessageBox.Show(this, "There are unsaved changes. Reload and discard them?",
@@ -914,7 +924,8 @@ namespace D365Tools.AuditManager
 
             var sb = new StringBuilder();
             sb.Append($"{env.Name}: auditing {(flag.Current ? "ON" : "off")}");
-            if (flag.IsDirty) sb.Append($"  (staged – saved value is “{(flag.Original ? "on" : "off")}”)");
+            if (flag.IsSaving) sb.Append("  (saving …)");
+            else if (flag.IsDirty) sb.Append($"  (staged – saved value is “{(flag.Original ? "on" : "off")}”)");
             if (!flag.CanChange) sb.Append("\nLocked: managed property IsAuditEnabled.CanBeChanged = false.");
             if (item is AuditEntityRow entity && entity.AttributesLoaded)
             {
@@ -960,6 +971,7 @@ namespace D365Tools.AuditManager
             var flag = item.Flag(env);
             Color back;
             if (!flag.Exists) back = UiTheme.MissingBack;
+            else if (flag.IsSaving) back = UiTheme.SavingBack;
             else if (flag.Error != null) back = UiTheme.ErrorBack;
             else if (flag.IsDirty) back = UiTheme.PendingBack;
             else if (flag.Current) back = UiTheme.OnBack;
@@ -974,10 +986,11 @@ namespace D365Tools.AuditManager
         private void Grid_CellBeginEdit(object sender, DataGridViewCellCancelEventArgs e)
         {
             var grid = (DataGridView)sender;
-            if (_saving || _busy)
+            if (_busy)
             {
+                // while saving you can keep working – only a running load blocks editing
                 e.Cancel = true;
-                SetStatus("Please wait until loading/saving has finished.");
+                SetStatus("Please wait until loading has finished.");
                 return;
             }
             if (!(grid.Columns[e.ColumnIndex].Tag is DataverseEnvironment env) || !(grid.Rows[e.RowIndex].Tag is AuditRowBase item))
@@ -1036,14 +1049,16 @@ namespace D365Tools.AuditManager
             if (e.Button != MouseButtons.Right) return;
             var grid = (DataGridView)sender;
             if (!(grid.Columns[e.ColumnIndex].Tag is DataverseEnvironment env)) return;
-            if (_saving || _busy) return;
+            if (_busy) return;
 
             var what = grid == _gridEntities ? "tables" : "columns";
             var menu = new ContextMenuStrip { Font = UiTheme.Regular };
             menu.Items.Add($"Enable auditing for all visible {what} in {env.Name}", null, (s, a) => SetAllVisible(grid, env, true));
             menu.Items.Add($"Disable auditing for all visible {what} in {env.Name}", null, (s, a) => SetAllVisible(grid, env, false));
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add($"Undo staged changes of visible {what} in {env.Name}", null, (s, a) => RevertVisible(grid, env));
+            var undo = menu.Items.Add($"Undo staged changes of visible {what} in {env.Name}", null, (s, a) => RevertVisible(grid, env));
+            undo.Enabled = !_saving;
+            if (_saving) undo.ToolTipText = "Available again when the running save has finished.";
             UiTheme.ApplyToolStrip(menu);
             menu.Closed += (s, a) => BeginInvoke(new Action(menu.Dispose));
             menu.Show(Cursor.Position);
@@ -1086,7 +1101,7 @@ namespace D365Tools.AuditManager
 
         private void ToggleSelected(DataGridView grid, DataverseEnvironment env)
         {
-            if (_saving || _busy) return;
+            if (_busy) return;
             var items = grid.SelectedRows.Cast<DataGridViewRow>().Select(r => r.Tag).OfType<AuditRowBase>().ToList();
             var flags = items.Select(i => i.Flag(env)).Where(f => f.Exists && f.CanChange).ToList();
             if (flags.Count == 0) return;
@@ -1102,7 +1117,7 @@ namespace D365Tools.AuditManager
 
         private async void AlignSelected(DataverseEnvironment source, IList<DataverseEnvironment> targets)
         {
-            if (_saving || _busy) return;
+            if (_busy) return;
             var rows = _gridEntities.SelectedRows.Cast<DataGridViewRow>().Select(r => r.Tag).OfType<AuditEntityRow>().ToList();
             if (rows.Count == 0)
             {
@@ -1216,11 +1231,19 @@ namespace D365Tools.AuditManager
                        + (prod.Count > 0 ? $"\n\n⚠ Production: {string.Join(", ", prod)}" : "")
                        + (publish ? "\n\nAfterwards only the affected tables are published." : "\n\nNothing will be published.")
                        + "\n\nSaving runs in the background (environments in parallel) – you can keep working.";
-            if (MessageBox.Show(this, text, "Save auditing", MessageBoxButtons.YesNo,
-                    prod.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Question) != DialogResult.Yes) return;
+            if (!Dialogs.Confirm(this, text, "Save auditing", prod.Count > 0)) return;
 
+            // From here on you can keep working: the snapshot below is what gets written,
+            // anything you change meanwhile stays yellow and goes with the next save.
             _saving = true;
+            foreach (var change in changes)
+            {
+                change.Flag.SavingValue = change.NewValue;
+                change.Flag.Error = null;
+            }
             UpdateCommandState();
+            RefreshVisuals();
+
             var total = changes.Count + (publish ? groups.Count : 0);
             int done = 0, failed = 0;
             _progress.Style = ProgressBarStyle.Blocks;
@@ -1230,17 +1253,25 @@ namespace D365Tools.AuditManager
 
             var progress = new Progress<SaveProgress>(p =>
             {
+                p.Apply?.Invoke(); // model updates always on the UI thread
+                if (!p.IsStep)
+                {
+                    _lblStatus.Text = p.Message;
+                    _log.Info(p.Message);
+                    return;
+                }
                 done++;
                 if (!p.Success) failed++;
                 _progress.Value = Math.Min(done, _progress.Maximum);
-                _lblStatus.Text = $"Saving {done}/{total} – {p.Message}";
+                _lblStatus.Text = $"Saving {done}/{total} – {p.Message}  (you can keep working)";
                 if (p.Success) _log.Success(p.Message); else _log.Error(p.Message);
+                UpdatePendingCount();
                 _gridEntities.Invalidate();
                 _gridFields.Invalidate();
             });
 
             var sw = Stopwatch.StartNew();
-            _log.Info($"Saving {changes.Count} change(s) in {groups.Count} environment(s) …");
+            _log.Info($"Saving {changes.Count} change(s) in {groups.Count} environment(s) in the background – you can keep working.");
             try
             {
                 await Task.WhenAll(groups.Select(g => Task.Run(() => SaveEnvironment(g.Key, g.ToList(), publish, progress))));
@@ -1253,16 +1284,37 @@ namespace D365Tools.AuditManager
             {
                 // Progress callbacks are posted to the UI thread – let them run first
                 await Task.Yield();
+                foreach (var change in changes) change.Flag.SavingValue = null;
                 _saving = false;
                 _progress.Visible = false;
-                RefreshGrids();
+                RefreshVisuals();
                 UpdatePendingCount();
                 UpdateCommandState();
+                var remaining = CollectChanges().Count;
                 var msg = failed == 0
                     ? $"Done: {changes.Count} change(s) saved in {sw.Elapsed.TotalSeconds:0} s."
                     : $"Done with {failed} error(s) – see the log; affected cells are red.";
+                if (remaining > 0) msg += $" {remaining} newer change(s) are staged – click Save again.";
                 SetStatus(msg);
                 if (failed == 0) _log.Success(msg); else _log.Error(msg);
+            }
+        }
+
+        /// <summary>Updates colours, checkboxes, ≠ markers and tooltips in place – without refilling (keeps what you are doing).</summary>
+        private void RefreshVisuals()
+        {
+            _filling = true;
+            try
+            {
+                foreach (var grid in new[] { _gridEntities, _gridFields })
+                {
+                    foreach (DataGridViewRow row in grid.Rows) UpdateRowVisuals(grid, row);
+                    grid.Invalidate();
+                }
+            }
+            finally
+            {
+                _filling = false;
             }
         }
 
@@ -1275,22 +1327,30 @@ namespace D365Tools.AuditManager
                 // table before its columns
                 foreach (var change in byEntity.OrderBy(c => c.Attribute == null ? 0 : 1))
                 {
+                    var c = change; // the worker never touches the model – Apply runs on the UI thread
                     try
                     {
-                        if (change.Attribute == null)
-                            SetEntityAudit(env.Service, change.Entity.LogicalName, change.NewValue);
+                        if (c.Attribute == null)
+                            SetEntityAudit(env.Service, c.Entity.LogicalName, c.NewValue);
                         else
-                            SetAttributeAudit(env.Service, change.Entity.LogicalName, change.Attribute.LogicalName, change.NewValue);
+                            SetAttributeAudit(env.Service, c.Entity.LogicalName, c.Attribute.LogicalName, c.NewValue);
 
-                        change.Flag.Original = change.NewValue;
-                        change.Flag.Error = null;
-                        touched.Add(change.Entity.LogicalName);
-                        progress.Report(new SaveProgress(true, $"[{env.Name}] {change.Display}: auditing {(change.NewValue ? "enabled" : "disabled")}"));
+                        touched.Add(c.Entity.LogicalName);
+                        progress.Report(new SaveProgress(true, $"[{env.Name}] {c.Display}: auditing {(c.NewValue ? "enabled" : "disabled")}", () =>
+                        {
+                            c.Flag.Original = c.NewValue;
+                            c.Flag.Error = null;
+                            c.Flag.SavingValue = null;
+                        }));
                     }
                     catch (Exception ex)
                     {
-                        change.Flag.Error = MetadataHelper.ErrorText(ex);
-                        progress.Report(new SaveProgress(false, $"[{env.Name}] {change.Display}: {change.Flag.Error}"));
+                        var error = MetadataHelper.ErrorText(ex);
+                        progress.Report(new SaveProgress(false, $"[{env.Name}] {c.Display}: {error}", () =>
+                        {
+                            c.Flag.Error = error;
+                            c.Flag.SavingValue = null;
+                        }));
                     }
                 }
             }
@@ -1303,6 +1363,7 @@ namespace D365Tools.AuditManager
             }
             try
             {
+                progress.Report(SaveProgress.Status($"[{env.Name}] Publishing {string.Join(", ", touched)} … (can take a few minutes – you can keep working)"));
                 MetadataHelper.Publish(env.Service, touched);
                 progress.Report(new SaveProgress(true, $"[{env.Name}] Published: {string.Join(", ", touched)}"));
             }
@@ -1390,7 +1451,7 @@ namespace D365Tools.AuditManager
             _txtFilter.Enabled = !_saving;
             _btnSave.Enabled = !_busy && !_saving && pending;
             _btnDiscard.Enabled = !_saving && pending;
-            _ddAlign.Enabled = !_saving && !_busy && _envs.Count > 1;
+            _ddAlign.Enabled = !_busy && _envs.Count > 1;
         }
 
         public override void ClosingPlugin(PluginCloseInfo info)

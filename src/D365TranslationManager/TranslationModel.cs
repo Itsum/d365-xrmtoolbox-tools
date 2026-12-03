@@ -90,6 +90,10 @@ namespace D365Tools.TranslationManager
         public void Set(int lcid, string value) => Current[lcid] = value ?? string.Empty;
 
         public bool IsDirty(int lcid) => !string.Equals(Get(lcid), GetOriginal(lcid), StringComparison.Ordinal);
+
+        /// <summary>This language is being written by a running save and was not edited again since.</summary>
+        public bool IsSaving(int lcid) =>
+            Snapshot != null && Snapshot.TryGetValue(lcid, out var value) && string.Equals(value, Get(lcid), StringComparison.Ordinal);
         public List<int> DirtyLanguages => Current.Keys.Union(Original.Keys).Where(IsDirty).ToList();
         public bool Dirty => Current.Keys.Union(Original.Keys).Any(IsDirty);
 

@@ -454,7 +454,12 @@ namespace D365Tools.TranslationManager
         /// <summary>Loads the table list (public: XrmToolBox re-invokes it by name after connecting).</summary>
         public async void LoadEntities()
         {
-            if (_busy || _saving || Service == null) return;
+            if (_saving)
+            {
+                SetStatus("Reloading is possible once the running save has finished – you can keep editing meanwhile.");
+                return;
+            }
+            if (_busy || Service == null) return;
             var names = MetadataHelper.ParseNames(_txtFilter.Text);
             var svc = Service;
             _busy = true;
@@ -516,7 +521,12 @@ namespace D365Tools.TranslationManager
 
         private void ReloadCurrentEntity()
         {
-            if (_selected == null || _saving) return;
+            if (_selected == null) return;
+            if (_saving)
+            {
+                SetStatus("Reloading is possible once the running save has finished.");
+                return;
+            }
             var details = CurrentDetails;
             if (details != null && details.All.Any(i => i.Dirty) &&
                 MessageBox.Show(this, $"Discard unsaved changes in {_selected.LogicalName} and reload?", "Reload",
@@ -631,13 +641,14 @@ namespace D365Tools.TranslationManager
         {
             var details = CurrentDetails;
             var search = _txtDetailSearch.Text.Trim();
+            // commit a cell that is being typed in BEFORE refilling, otherwise the input would be lost
+            foreach (var grid in _grids.Values.Where(g => g.IsCurrentCellInEditMode)) grid.EndEdit();
             _filling = true;
             try
             {
                 foreach (var area in Areas)
                 {
                     var grid = _grids[area];
-                    if (grid.IsCurrentCellInEditMode) grid.EndEdit();
                     var all = details?.ItemsFor(area) ?? new List<TranslationItem>();
                     var rows = all
                         .Where(i => i.Matches(search))
@@ -677,6 +688,7 @@ namespace D365Tools.TranslationManager
         private string CellTooltip(TranslationItem item, int lcid)
         {
             if (!item.CanEdit) return "Locked: " + item.ReadOnlyReason;
+            if (item.IsSaving(lcid)) return $"Saving “{item.Get(lcid)}” … – you can keep editing other cells.";
             if (item.Error != null && item.IsDirty(lcid)) return "Error on save: " + item.Error;
             if (item.IsDirty(lcid)) return $"Staged. Saved value: “{item.GetOriginal(lcid)}”";
             if (item.IsMissing(lcid, _languages)) return $"{Languages.Name(lcid)} text is missing – double-click or F2 to add it.";
@@ -700,7 +712,8 @@ namespace D365Tools.TranslationManager
             {
                 _lblExplainTitle.Text = "What am I changing – and where?";
                 _txtExplain.Text = "Click a cell in a language column. This box then tells you which text it is, where Dataverse stores it, where users see it and what happens when you save.\n\n" +
-                                   "Colours: yellow = changed (not saved yet) · pink = translation missing · grey = locked · red = error on save.\n" +
+                                   "Colours: yellow = changed (not saved yet) · blue = being saved · pink = translation missing · grey = locked · red = error on save.\n" +
+                                   "While saving you can keep editing – new changes go with the next save.\n" +
                                    "Use “Languages” in the toolbar to show and edit more languages.";
                 return;
             }
@@ -731,6 +744,7 @@ namespace D365Tools.TranslationManager
                 back = UiTheme.SurfaceAlt;
                 fore = UiTheme.TextDisabled;
             }
+            else if (item.IsSaving(lcid)) back = UiTheme.SavingBack;
             else if (item.Error != null && item.IsDirty(lcid)) back = UiTheme.ErrorBack;
             else if (item.IsDirty(lcid)) back = UiTheme.PendingBack;
             else if (item.IsMissing(lcid, _languages)) back = UiTheme.MissingTranslationBack;
@@ -750,12 +764,7 @@ namespace D365Tools.TranslationManager
                 e.Cancel = true;
                 return;
             }
-            if (_saving)
-            {
-                e.Cancel = true;
-                SetStatus("Please wait – saving is in progress.");
-            }
-            else if (!item.CanEdit)
+            if (!item.CanEdit)
             {
                 e.Cancel = true;
                 SetStatus("Locked: " + item.ReadOnlyReason);
@@ -834,15 +843,17 @@ namespace D365Tools.TranslationManager
                        (_env.LooksLikeProduction ? "\n\n⚠ This looks like a PRODUCTION environment." : "") +
                        (publish ? "\n\nAfterwards only the affected components are published once." : "\n\nNothing will be published – changes show up only after publishing.") +
                        "\n\nSaving runs in the background – you can keep working.";
-            if (MessageBox.Show(this, text, "Save labels", MessageBoxButtons.YesNo,
-                    _env.LooksLikeProduction || globals.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Question) != DialogResult.Yes)
+            if (!Dialogs.Confirm(this, text, "Save labels", _env.LooksLikeProduction || globals.Count > 0))
             {
                 foreach (var item in dirty) item.Snapshot = null;
                 return;
             }
 
+            // From here on you can keep working: the snapshots are what gets written,
+            // anything you change meanwhile stays yellow and goes with the next save.
             _saving = true;
             UpdateCommandState();
+            RefreshDetailVisuals();
             var total = plan.Count + (publish ? 1 : 0);
             int done = 0, failed = 0;
             _progress.Style = ProgressBarStyle.Blocks;
@@ -852,17 +863,25 @@ namespace D365Tools.TranslationManager
 
             var progress = new Progress<SaveProgress>(p =>
             {
+                p.Apply?.Invoke(); // model updates always on the UI thread
+                if (!p.IsStep)
+                {
+                    _lblStatus.Text = p.Message;
+                    _log.Info(p.Message);
+                    return;
+                }
                 done++;
                 if (!p.Success) failed++;
                 _progress.Value = Math.Min(done, _progress.Maximum);
-                _lblStatus.Text = $"Saving {done}/{total} – {p.Message}";
+                _lblStatus.Text = $"Saving {done}/{total} – {p.Message}  (you can keep working)";
                 if (p.Success) _log.Success(p.Message); else _log.Error(p.Message);
-                foreach (var g in _grids.Values) g.Invalidate();
+                UpdatePendingCount();
+                RefreshDetailVisuals();
             });
 
             var svc = Service;
             var sw = Stopwatch.StartNew();
-            _log.Info($"Saving {dirty.Count} text(s) with {plan.Count} request(s) …");
+            _log.Info($"Saving {dirty.Count} text(s) with {plan.Count} request(s) in the background – you can keep working.");
             try
             {
                 await Task.Run(() => TranslationService.Execute(svc, plan, publish, progress));
@@ -874,18 +893,39 @@ namespace D365Tools.TranslationManager
             finally
             {
                 await Task.Yield();
+                foreach (var item in dirty) item.Snapshot = null;
                 _saving = false;
                 _progress.Visible = false;
                 SyncEntityListLabels();
-                FillEntityGrid();
-                FillDetailGrids();
+                RefreshDetailVisuals();
                 UpdatePendingCount();
+                var remaining = AllDirty().Count();
                 var msg = failed == 0
                     ? $"Done: {dirty.Count} text(s) saved in {sw.Elapsed.TotalSeconds:0} s."
                     : $"Done with {failed} error(s) – see the log; affected cells are red.";
+                if (remaining > 0) msg += $" {remaining} newer change(s) are staged – click Save again.";
                 SetStatus(msg);
                 if (failed == 0) _log.Success(msg); else _log.Error(msg);
             }
+        }
+
+        /// <summary>Updates colours, tooltips, tab titles and the table list in place – no refill, so typing is not interrupted.</summary>
+        private void RefreshDetailVisuals()
+        {
+            foreach (var area in Areas)
+            {
+                var grid = _grids[area];
+                foreach (DataGridViewRow row in grid.Rows)
+                {
+                    if (!(row.Tag is TranslationItem item)) continue;
+                    for (var i = 0; i < _languages.Count && 3 + i < row.Cells.Count; i++)
+                        row.Cells[3 + i].ToolTipText = CellTooltip(item, _languages[i]);
+                }
+                grid.Invalidate();
+                UpdatePivotTitle(area, grid.RowCount);
+            }
+            foreach (var entity in _details.Keys.ToList()) RefreshEntityListRow(entity);
+            UpdateExplain();
         }
 
         private void SyncEntityListLabels()
