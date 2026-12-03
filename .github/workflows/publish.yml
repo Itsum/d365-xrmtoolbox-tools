@@ -1,0 +1,55 @@
+# Publishes both tools to nuget.org (→ XrmToolBox Tool Library) with NuGet trusted publishing – no API key stored.
+#
+# Release a new version:
+#   1. Raise <Version> in Directory.Build.props (4 parts, must not end with .0), commit and push.
+#   2. On GitHub: Releases → "Draft a new release" → tag v<Version> (e.g. v1.2026.12.1) → Publish release.
+#   This workflow then builds, checks (pack.ps1) and pushes both packages.
+#
+# nuget.org policy (Account → Trusted Publishing): owner itsum, repository Itsum/d365-xrmtoolbox-tools, workflow file publish.yml.
+
+name: Publish to NuGet
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # required for NuGet trusted publishing (OIDC)
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Release tag must match the version
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          [xml]$props = Get-Content Directory.Build.props
+          $version = ($props.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
+          $tag = $env:TAG.TrimStart('v')
+          if ($tag -ne $version) { throw "Release tag '$env:TAG' does not match <Version>$version</Version> in Directory.Build.props" }
+          Write-Host "Publishing version $version"
+
+      - name: Build, pack and check against the Tool Library checklist
+        shell: powershell
+        run: .\pack.ps1 -CheckUrls
+
+      - name: NuGet login (trusted publishing)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: itsum
+
+      - name: Push to nuget.org
+        shell: pwsh
+        run: dotnet nuget push "artifacts/*.nupkg" --api-key "${{ steps.login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
