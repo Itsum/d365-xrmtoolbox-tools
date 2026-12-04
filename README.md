@@ -147,7 +147,7 @@ a tag **`v<Version>`** publishes every tool whose version is exactly that.
 1. Copy `src/AuditManager/AuditManager.csproj` and `.nuspec` to `src/<Name>/<Name>.*` and adjust: `AssemblyName`/`RootNamespace` `Itsum.<Name>`,
    `Product` “Itsum &lt;Readable name&gt;”, `<Version>`, `NuspecFile`; in the nuspec id `Itsum.<Name>`, title, description, release notes, tags (incl. `Itsum`), icon and readme files.
 2. `dotnet sln ItsumTools.sln add src/<Name>/<Name>.csproj`
-3. Plugin class with `ExportMetadata("Name", "Itsum <Readable name>")`; logos via `tools/generate-icons.ps1`; `docs/nuget/README-<Name>.md`.
+3. Plugin class with `ExportMetadata("Name", "Itsum <Readable name>")`; logos via `tools/generate-icons.ps1` (`Draw-ItsumTile` with the tool's colour + a white symbol – the orange Itsum corner marks every tool); `docs/nuget/README-<Name>.md`.
 4. A section **`## Itsum <Readable name>`** in this README – the tool's project page (nuget.org, Tool Library) and Help in XrmToolBox point to it
    (`pack.ps1` fails without it).
 5. Smoke test: add the source folder to `tools/UiPreview/UiPreview.csproj` and the tool to `tools/UiPreview/Program.cs`.

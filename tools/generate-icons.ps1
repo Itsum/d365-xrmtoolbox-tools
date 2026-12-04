@@ -14,9 +14,23 @@ function New-RoundedPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) 
     $p
 }
 
+# Itsum look shared by every tool: rounded tile in the tool's own colour + orange Itsum corner (bottom right),
+# white symbol on top. A new tool only needs its colour and symbol.
+$ItsumOrange = [System.Drawing.Color]::FromArgb(247, 99, 12)
+function Draw-ItsumTile($g, [int]$s, [System.Drawing.Color]$color) {
+    $tile = New-RoundedPath 0 0 ($s - 1) ($s - 1) ($s * 0.24)
+    $g.FillPath((New-Object System.Drawing.SolidBrush $color), $tile)
+    $g.SetClip($tile)
+    $g.FillPolygon((New-Object System.Drawing.SolidBrush $ItsumOrange), [System.Drawing.PointF[]]@(
+        (New-Object System.Drawing.PointF $s, ($s * 0.66)),
+        (New-Object System.Drawing.PointF $s, $s),
+        (New-Object System.Drawing.PointF ($s * 0.66), $s)))
+    $g.ResetClip()
+}
+
 function Draw-Audit($g, [int]$s) {
     $blue = [System.Drawing.Color]::FromArgb(0, 120, 212)
-    $g.FillPath((New-Object System.Drawing.SolidBrush $blue), (New-RoundedPath 0 0 ($s - 1) ($s - 1) ($s * 0.24)))
+    Draw-ItsumTile $g $s $blue
     # shield
     $shield = New-Object System.Drawing.Drawing2D.GraphicsPath
     $cx = $s / 2
@@ -40,7 +54,7 @@ function Draw-Audit($g, [int]$s) {
 
 function Draw-Translation($g, [int]$s) {
     $teal = [System.Drawing.Color]::FromArgb(0, 128, 116)
-    $g.FillPath((New-Object System.Drawing.SolidBrush $teal), (New-RoundedPath 0 0 ($s - 1) ($s - 1) ($s * 0.24)))
+    Draw-ItsumTile $g $s $teal
     $back = New-RoundedPath ($s * 0.40) ($s * 0.38) ($s * 0.46) ($s * 0.40) ($s * 0.12)
     $g.FillPath((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(178, 255, 255, 255))), $back)
     $front = New-RoundedPath ($s * 0.14) ($s * 0.18) ($s * 0.46) ($s * 0.40) ($s * 0.12)
