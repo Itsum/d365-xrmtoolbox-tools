@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
@@ -7,18 +7,19 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using D365Tools.Shared;
+using Itsum.Shared;
 using McTools.Xrm.Connection;
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using Microsoft.Xrm.Sdk.Metadata;
+using Microsoft.Xrm.Sdk.Metadata.Query;
 using Microsoft.Xrm.Sdk.Query;
 using XrmToolBox.Extensibility;
 using XrmToolBox.Extensibility.Interfaces;
 using Label = System.Windows.Forms.Label;
-using SolutionInfo = D365Tools.Shared.SolutionInfo;
+using SolutionInfo = Itsum.Shared.SolutionInfo;
 
-namespace D365Tools.AuditManager
+namespace Itsum.AuditManager
 {
     /// <summary>
     /// Shows auditing of tables and columns for several environments (e.g. DEV/TEST/PROD) side by side.
@@ -40,6 +41,9 @@ namespace D365Tools.AuditManager
         private readonly Dictionary<string, AuditEntityRow> _entities = new Dictionary<string, AuditEntityRow>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<DataverseEnvironment, OrgAuditInfo> _orgAudit = new Dictionary<DataverseEnvironment, OrgAuditInfo>();
         private readonly Timer _searchTimer = new Timer { Interval = 250 };
+        private bool _searchEntities, _searchFields;
+        /// <summary>Save progress: pending count + repaint at most every 200 ms (not once per request).</summary>
+        private readonly Timer _visualTimer = new Timer { Interval = 200 };
         private readonly ToolTip _toolTip = new ToolTip();
         private readonly ToolSettings _settings;
 
@@ -58,7 +62,11 @@ namespace D365Tools.AuditManager
 
         private List<SolutionInfo> _solutions;
         private SolutionScope _scope;
+        private readonly Dictionary<Guid, SolutionScope> _scopeCache = new Dictionary<Guid, SolutionScope>();
         private bool _addToSolution = true;
+        /// <summary>All tables were read (switching to a solution then needs no request).</summary>
+        private bool _allTablesLoaded;
+        private ActivityBar _activity;
         private readonly ChangeLog _changeLog = new ChangeLog();
         private FlowLayoutPanel _envBar;
         private DataGridView _gridEntities, _gridFields;
@@ -67,7 +75,6 @@ namespace D365Tools.AuditManager
         private SplitContainer _outerSplit, _innerSplit;
         private StatusStrip _statusStrip;
         private ToolStripStatusLabel _lblStatus, _lblPending;
-        private ToolStripProgressBar _progress;
         private LogPanel _log;
 
         public AuditManagerControl()
@@ -75,7 +82,21 @@ namespace D365Tools.AuditManager
             _settings = ToolSettings.Load(typeof(AuditManagerPlugin));
             UiTheme.SetMode(_settings.Theme);
             BuildUi();
-            _searchTimer.Tick += (s, e) => { _searchTimer.Stop(); RefreshGrids(); };
+            _searchTimer.Tick += (s, e) =>
+            {
+                _searchTimer.Stop();
+                // only the grid whose search box changed
+                if (_searchEntities) FillEntityGrid();
+                if (_searchFields) FillFieldGrid();
+                _searchEntities = _searchFields = false;
+            };
+            _visualTimer.Tick += (s, e) =>
+            {
+                _visualTimer.Stop();
+                UpdatePendingCount();
+                _gridEntities.Invalidate();
+                _gridFields.Invalidate();
+            };
             UiTheme.Changed += OnThemeChanged;
             ApplyTheme();
         }
@@ -90,6 +111,7 @@ namespace D365Tools.AuditManager
             {
                 UiTheme.Changed -= OnThemeChanged;
                 _searchTimer.Dispose();
+                _visualTimer.Dispose();
                 _toolTip.Dispose();
             }
             base.Dispose(disposing);
@@ -110,7 +132,7 @@ namespace D365Tools.AuditManager
                 AutoSize = false,
                 Width = 260,
                 Text = "account, contact, salesorder",
-                ToolTipText = "Logical names, comma separated (e.g. account, contact, salesorder).\nLeave empty for all tables. Enter = Load."
+                ToolTipText = "Logical names, comma separated (e.g. account, contact, salesorder).\nLeave empty for all tables (or the tables of the chosen solution). Enter = Load."
             };
             _txtFilter.KeyDown += (s, e) =>
             {
@@ -177,7 +199,14 @@ namespace D365Tools.AuditManager
                 _btnHideLocked,
                 new ToolStripSeparator(),
                 _ddLanguages,
-                _ddTheme
+                _ddTheme,
+                ColorLegend.Create(
+                    ("Audit on", () => UiTheme.OnBack, null, "Green: auditing is enabled."),
+                    ("≠ differs", () => UiTheme.WarnBack, () => UiTheme.WarnText, "Orange ≠: the environments differ (or the item is missing in one)."),
+                    ("Changed – not saved", () => UiTheme.PendingBack, null, "Yellow: you ticked/unticked it – it is written with “Save”."),
+                    ("Saving …", () => UiTheme.SavingBack, null, "Blue: being written right now (in the background)."),
+                    ("Error", () => UiTheme.ErrorBack, null, "Red: saving failed – see the log."),
+                    ("Not there", () => UiTheme.MissingBack, () => UiTheme.TextDisabled, "Grey –: the table/column does not exist in this environment."))
             });
             UiTheme.StyleToolStrip(_viewbar);
             _viewbar.Padding = new Padding(8, 0, 8, 2);
@@ -188,7 +217,7 @@ namespace D365Tools.AuditManager
             _envBar = UiTheme.Role(new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 42,
+                Height = 46,
                 Padding = new Padding(8, 7, 8, 5),
                 WrapContents = false,
                 AutoScroll = true
@@ -199,10 +228,10 @@ namespace D365Tools.AuditManager
             _gridFields = CreateGrid();
             _gridEntities.SelectionChanged += GridEntities_SelectionChanged;
 
-            var entityPanel = UiHelpers.GridPanel(_gridEntities, "Tables", "Search (name or display name) …", out _lblEntitiesTitle, out _txtEntitySearch);
-            var fieldPanel = UiHelpers.GridPanel(_gridFields, "Columns", "Search columns …", out _lblFieldsTitle, out _txtFieldSearch);
-            _txtEntitySearch.TextChanged += (s, e) => { _searchTimer.Stop(); _searchTimer.Start(); };
-            _txtFieldSearch.TextChanged += (s, e) => { _searchTimer.Stop(); _searchTimer.Start(); };
+            var entityPanel = UiHelpers.GridPanel(_gridEntities, "Tables", "Search (name or display name) …  Ctrl+F", out _lblEntitiesTitle, out _txtEntitySearch);
+            var fieldPanel = UiHelpers.GridPanel(_gridFields, "Columns", "Search columns …  Ctrl+F", out _lblFieldsTitle, out _txtFieldSearch);
+            _txtEntitySearch.TextChanged += (s, e) => { _searchEntities = true; _searchTimer.Stop(); _searchTimer.Start(); };
+            _txtFieldSearch.TextChanged += (s, e) => { _searchFields = true; _searchTimer.Stop(); _searchTimer.Start(); };
 
             _innerSplit = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterWidth = 5 };
             _innerSplit.Panel1.Controls.Add(entityPanel);
@@ -218,11 +247,15 @@ namespace D365Tools.AuditManager
             _statusStrip = new StatusStrip { SizingGrip = false, Font = UiTheme.Regular };
             _lblStatus = new ToolStripStatusLabel("Connect to an environment to start.") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
             _lblPending = new ToolStripStatusLabel { Font = UiTheme.Bold };
-            _progress = new ToolStripProgressBar { Width = 220, Visible = false };
-            _statusStrip.Items.AddRange(new ToolStripItem[] { _lblStatus, _lblPending, _progress });
+            // progress is shown in the activity strip / loading overlay – no second progress bar down here
+            _statusStrip.Items.AddRange(new ToolStripItem[] { _lblStatus, _lblPending });
+
+            // what runs in the background (saving) – under the environment bar
+            _activity = new ActivityBar();
 
             // Docking order: Fill first, then Top/Bottom
             Controls.Add(_outerSplit);
+            Controls.Add(_activity);
             Controls.Add(_envBar);
             Controls.Add(_viewbar);
             Controls.Add(_toolbar);
@@ -236,6 +269,12 @@ namespace D365Tools.AuditManager
             UpdateCommandState();
             ResumeLayout();
         }
+
+        /// <summary>Tables + columns (everything except the log) – covered while loading.</summary>
+        private Control ContentArea => _outerSplit.Panel1;
+
+        /// <summary>Column side – covered while columns are read.</summary>
+        private Control ColumnArea => _innerSplit.Panel2;
 
         private DataGridView CreateGrid()
         {
@@ -461,6 +500,11 @@ namespace D365Tools.AuditManager
                 }
             }
 
+            var auditData = new LinkLabel { Text = "Audit data ▾", AutoSize = true, Margin = new Padding(0, 3, 4, 0), LinkColor = UiTheme.Accent, ActiveLinkColor = UiTheme.Accent, LinkBehavior = LinkBehavior.HoverUnderline };
+            _toolTip.SetToolTip(auditData, $"{env.Name}: organization audit settings, audit log size per table, audit history of a record");
+            auditData.LinkClicked += (s, e) => ShowAuditDataMenu(env, auditData);
+            chip.Controls.Add(auditData);
+
             if (!env.IsPrimary)
             {
                 var remove = new LinkLabel { Text = "✕", AutoSize = true, Margin = new Padding(2, 3, 0, 0), LinkColor = UiTheme.TextSecondary, ActiveLinkColor = UiTheme.TextSecondary, LinkBehavior = LinkBehavior.NeverUnderline };
@@ -488,7 +532,19 @@ namespace D365Tools.AuditManager
         {
             if (keyData == (Keys.Control | Keys.S)) { SaveChanges(); return true; }
             if (keyData == Keys.F5) { ExecuteMethod(LoadEntities); return true; }
+            if (keyData == (Keys.Control | Keys.F)) { FocusSearch(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        /// <summary>Ctrl+F: the search box of the list you are in (columns on the right, otherwise tables); again = the other one.</summary>
+        internal void FocusSearch()
+        {
+            var box = _txtEntitySearch.Focused ? _txtFieldSearch
+                : _txtFieldSearch.Focused ? _txtEntitySearch
+                : _innerSplit.Panel2.ContainsFocus ? _txtFieldSearch
+                : _txtEntitySearch;
+            box.Focus();
+            box.SelectAll();
         }
 
         #endregion
@@ -517,30 +573,96 @@ namespace D365Tools.AuditManager
             AddAdditionalOrganization();
         }
 
-        private void RebuildEnvironments()
+        /// <summary>Additional environments whose connection is being opened (in the background).</summary>
+        private readonly HashSet<ConnectionDetail> _connecting = new HashSet<ConnectionDetail>();
+
+        /// <summary>Opened connections of the additional environments.</summary>
+        private readonly Dictionary<ConnectionDetail, IOrganizationService> _additionalServices = new Dictionary<ConnectionDetail, IOrganizationService>();
+
+        private List<ConnectionDetail> AdditionalDetails() =>
+            AdditionalConnectionDetails.ToList()
+                .Where(d => ConnectionDetail == null || d.ConnectionId != ConnectionDetail.ConnectionId)
+                .ToList();
+
+        /// <summary>
+        /// Updates the environment columns. Additional environments that are not connected yet are connected in the
+        /// background first (signing in can take many seconds) – XrmToolBox stays responsive meanwhile.
+        /// </summary>
+        private async void RebuildEnvironments()
         {
             if (InvokeRequired) { BeginInvoke(new Action(RebuildEnvironments)); return; }
+            if (IsDisposed) return;
 
+            var pending = AdditionalDetails()
+                // not d.ServiceClient: reading it connects synchronously (XrmToolBox froze while signing in)
+                .Where(d => !_additionalServices.ContainsKey(d) && !_connecting.Contains(d))
+                .ToList();
+            if (pending.Count > 0)
+            {
+                // what is connected already is shown at once
+                ApplyEnvironments();
+                foreach (var detail in pending) _connecting.Add(detail);
+                var names = string.Join(", ", pending.Select(d => d.ConnectionName));
+                using (BeginOperation($"Connecting to {names} …", null, "Signing in to the added environment(s) – you can keep working."))
+                {
+                    await Task.WhenAll(pending.Select(async detail =>
+                    {
+                        try
+                        {
+                            var svc = await DataverseConnections.ConnectAsync(detail);
+                            if (svc != null) _additionalServices[detail] = svc;
+                            else _log.Error($"No connection to {detail.ConnectionName}.");
+                        }
+                        catch (Exception ex)
+                        {
+                            _log.Error($"No connection to {detail.ConnectionName}: {MetadataHelper.ErrorText(ex)}");
+                        }
+                        finally
+                        {
+                            _connecting.Remove(detail);
+                        }
+                    }));
+                }
+                if (IsDisposed) return;
+            }
+            ApplyEnvironments();
+        }
+
+        /// <summary>Shows the main environment plus every additional environment whose connection is open.</summary>
+        private void ApplyEnvironments()
+        {
             var envs = new List<DataverseEnvironment>();
             if (Service != null && ConnectionDetail != null)
                 envs.Add(new DataverseEnvironment(ConnectionDetail, Service, true));
-            foreach (var detail in AdditionalConnectionDetails.ToList())
+            var additional = AdditionalDetails();
+            foreach (var removed in _additionalServices.Keys.Where(k => !additional.Contains(k)).ToList())
+                _additionalServices.Remove(removed); // removed in XrmToolBox
+            foreach (var detail in additional)
             {
-                if (ConnectionDetail != null && detail.ConnectionId == ConnectionDetail.ConnectionId) continue;
-                IOrganizationService svc = detail.ServiceClient ?? detail.GetCrmServiceClient(false);
-                if (svc != null) envs.Add(new DataverseEnvironment(detail, svc, false));
+                if (_additionalServices.TryGetValue(detail, out var svc) && svc != null)
+                    envs.Add(new DataverseEnvironment(detail, svc, false));
             }
 
             var unchanged = envs.Count == _envs.Count
                 && envs.Zip(_envs, (a, b) => ReferenceEquals(a.Detail, b.Detail) && ReferenceEquals(a.Service, b.Service)).All(x => x);
             if (unchanged) return;
 
-            var hadData = _entities.Count > 0;
+            var oldPrimary = _envs.FirstOrDefault(e => e.IsPrimary);
+            var newPrimary = envs.FirstOrDefault(e => e.IsPrimary);
+            var primaryChanged = oldPrimary == null || newPrimary == null
+                                 || !Equals(oldPrimary.Detail.ConnectionId, newPrimary.Detail.ConnectionId)
+                                 || !ReferenceEquals(oldPrimary.Service, newPrimary.Service);
+            // environment added/removed: the same tables again (the new environment needs its column);
+            // another main environment: the tables of the filter again (like before); nothing loaded yet: wait for Load
+            var reload = _entities.Count == 0 ? null
+                : !primaryChanged ? (_allTablesLoaded ? new List<string>() : _entities.Keys.ToList())
+                : MetadataHelper.ParseNames(_txtFilter.Text);
             if (CollectChanges().Count > 0) _log.Warn("Environments changed – unsaved changes were discarded.");
 
             _envs.Clear();
             _envs.AddRange(envs);
             _entities.Clear();
+            _allTablesLoaded = false;
             _orgAudit.Clear();
             _selectedEntity = null;
 
@@ -548,18 +670,26 @@ namespace D365Tools.AuditManager
             RebuildColumns(_gridFields, true);
             RebuildAlignMenu();
             RebuildAuditDataMenu();
-            _solutions = null;
-            _scope = null;
-            RebuildSolutionMenu();
-            LoadSolutions();
+            if (primaryChanged)
+            {
+                // solutions are read from the main environment
+                _solutions = null;
+                _scope = null;
+                _scopeCache.Clear();
+                // nothing loaded yet: suggest the tables used last time in this environment
+                var remembered = reload == null ? _settings.ChoiceFor(PrimaryUrl)?.Tables : null;
+                if (remembered != null) _txtFilter.Text = remembered;
+                RebuildSolutionMenu();
+                LoadSolutions();
+            }
             ApplyTheme();
             UpdateFieldsTitle();
             _lblEntitiesTitle.Text = "Tables";
             UpdatePendingCount();
 
             if (_envs.Count > 0) _log.Info($"Connected: {string.Join(", ", _envs.Select(x => x.Name))}");
-            SetStatus(_envs.Count == 0 ? "Not connected." : $"{_envs.Count} environment(s) connected – click Load.");
-            if (hadData && _envs.Count > 0) LoadEntities();
+            SetStatus(_envs.Count == 0 ? "Not connected." : reload != null ? "Reading the tables for the changed environments …" : ConnectedHint());
+            if (reload != null && _envs.Count > 0) _ = LoadTablesAsync(reload, true);
         }
 
         private async void EnableOrgAudit(DataverseEnvironment env)
@@ -570,7 +700,7 @@ namespace D365Tools.AuditManager
                     "Organization auditing", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             try
             {
-                using (BeginOperation($"Enabling organization auditing in {env.Name} …"))
+                using (BeginOperation($"Enabling organization auditing in {env.Name} …", ContentArea, "Same as Settings → Auditing → Start Auditing."))
                 {
                     await Task.Run(() => env.Service.Update(new Entity("organization", org.OrganizationId) { ["isauditenabled"] = true }));
                 }
@@ -612,75 +742,114 @@ namespace D365Tools.AuditManager
 
             var names = MetadataHelper.ParseNames(_txtFilter.Text);
             if (names.Count == 0 && _scope != null) names = _scope.EntityNames.ToList();
-            var envs = _envs.ToList();
-            _busy = true;
-            UpdateCommandState();
-            try
-            {
-                EnvLoadResult[] results;
-                using (BeginOperation(names.Count == 0 ? "Loading all tables …" : $"Loading {names.Count} table(s) from {envs.Count} environment(s) …"))
-                {
-                    results = await Task.WhenAll(envs.Select(env => Task.Run(() => LoadEnvironment(env, names))));
-                }
-
-                _entities.Clear();
-                _orgAudit.Clear();
-                _selectedEntity = null;
-
-                foreach (var r in results)
-                {
-                    if (r.Org != null) _orgAudit[r.Env] = r.Org;
-                    if (r.Error != null)
-                    {
-                        _log.Error($"[{r.Env.Name}] Loading failed: {MetadataHelper.ErrorText(r.Error)}");
-                        continue;
-                    }
-                    foreach (var em in r.Entities)
-                    {
-                        if (!_entities.TryGetValue(em.LogicalName, out var row))
-                        {
-                            row = new AuditEntityRow { LogicalName = em.LogicalName, IsCustom = em.IsCustomEntity == true };
-                            _entities[em.LogicalName] = row;
-                        }
-                        MetadataHelper.MergeLabels(row.Labels, em.DisplayName);
-                        var value = em.IsAuditEnabled?.Value ?? false;
-                        row.Flags[r.Env] = new AuditFlag
-                        {
-                            Exists = true,
-                            CanChange = em.IsAuditEnabled?.CanBeChanged ?? false,
-                            Original = value,
-                            Current = value,
-                            MetadataId = em.MetadataId ?? Guid.Empty
-                        };
-                    }
-                    var org = r.Org;
-                    _log.Info($"[{r.Env.Name}] {r.Entities.Length} table(s) loaded. Organization auditing: {(org == null || org.Error != null ? "unknown" : org.IsAuditEnabled ? "on" : "OFF")}");
-                }
-
-                var notFound = names.Where(n => !_entities.ContainsKey(n)).ToList();
-                if (notFound.Count > 0) _log.Warn($"Not found in any environment: {string.Join(", ", notFound)}");
-
-                UpdateLanguages();
-                RenderEnvBar();
-                FillEntityGrid();
-                SetStatus($"{_entities.Count} table(s) loaded.");
-
-                if (_entities.Count <= EagerAttributeLoadLimit)
-                    await LoadAttributesAsync(_entities.Values.ToList());
-                else
-                    ShowFields();
-            }
-            catch (Exception ex)
-            {
-                _log.Error("Loading failed: " + MetadataHelper.ErrorText(ex));
-                MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Loading failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                _busy = false;
-                UpdateCommandState();
-            }
+            if (_scope == null) Remember((s, url) => s.RememberTables(url, _txtFilter.Text.Trim()));
+            await LoadTablesAsync(names, true);
         }
+
+        /// <summary>
+        /// Reads tables (empty = all) from all environments. <paramref name="refresh"/> = read everything again
+        /// (Load / F5); otherwise tables read before stay (with their staged changes) and only missing ones are read.
+        /// </summary>
+        private async Task LoadTablesAsync(List<string> names, bool refresh)
+        {
+            if (_busy || _saving || _envs.Count == 0) return;
+            var all = names.Count == 0;
+            var missing = all || refresh ? names : names.Where(n => !_entities.ContainsKey(n)).ToList();
+            var read = refresh || (all ? !_allTablesLoaded : missing.Count > 0);
+            var envs = _envs.ToList();
+            var watch = Stopwatch.StartNew();
+
+            if (read)
+            {
+                _busy = true;
+                UpdateCommandState();
+                try
+                {
+                    EnvLoadResult[] results;
+                    // languages and organization settings only on a full load (or when still unknown)
+                    var full = refresh || envs.Any(e => !_orgAudit.ContainsKey(e));
+                    using (BeginOperation(all ? "Loading all tables …" : $"Loading {missing.Count} table(s) from {envs.Count} environment(s) …", ContentArea,
+                               (all ? "Every table with its audit setting" : string.Join(", ", missing.Take(6)) + (missing.Count > 6 ? $" and {missing.Count - 6} more" : ""))
+                               + $" – from {string.Join(", ", envs.Select(e => e.Name))}."))
+                    {
+                        results = await Task.WhenAll(envs.Select(env => Task.Run(() => LoadEnvironment(env, missing, full))));
+                    }
+
+                    if (refresh)
+                    {
+                        _entities.Clear();
+                        _orgAudit.Clear();
+                        _selectedEntity = null;
+                        _allTablesLoaded = false;
+                    }
+
+                    foreach (var r in results)
+                    {
+                        if (r.Org != null) _orgAudit[r.Env] = r.Org;
+                        if (r.Error != null)
+                        {
+                            _log.Error($"[{r.Env.Name}] Loading failed: {MetadataHelper.ErrorText(r.Error)}");
+                            continue;
+                        }
+                        foreach (var em in r.Entities)
+                        {
+                            if (!_entities.TryGetValue(em.LogicalName, out var row))
+                            {
+                                row = new AuditEntityRow { LogicalName = em.LogicalName, IsCustom = em.IsCustomEntity == true };
+                                _entities[em.LogicalName] = row;
+                            }
+                            else if (row.Flags.TryGetValue(r.Env, out var existing) && existing.Current != existing.Original)
+                            {
+                                continue; // read before and changed meanwhile – keep the staged change
+                            }
+                            MetadataHelper.MergeLabels(row.Labels, em.DisplayName);
+                            var value = em.IsAuditEnabled?.Value ?? false;
+                            row.Flags[r.Env] = new AuditFlag
+                            {
+                                Exists = true,
+                                CanChange = em.IsAuditEnabled?.CanBeChanged ?? false,
+                                Original = value,
+                                Current = value,
+                                MetadataId = em.MetadataId ?? Guid.Empty
+                            };
+                        }
+                        var org = _orgAudit.TryGetValue(r.Env, out var o) ? o : null;
+                        _log.Info($"[{r.Env.Name}] {r.Entities.Length} table(s) read in {watch.Elapsed.TotalSeconds:0.0} s. Organization auditing: {(org == null || org.Error != null ? "unknown" : org.IsAuditEnabled ? "on" : "OFF")}");
+                    }
+                    if (all && results.All(r => r.Error == null)) _allTablesLoaded = true;
+                }
+                catch (Exception ex)
+                {
+                    _log.Error("Loading failed: " + MetadataHelper.ErrorText(ex));
+                    MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Loading failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                finally
+                {
+                    _busy = false;
+                    UpdateCommandState();
+                }
+            }
+
+            var notFound = names.Where(n => !_entities.ContainsKey(n)).ToList();
+            if (notFound.Count > 0) _log.Warn($"Not found in any environment: {string.Join(", ", notFound)}");
+
+            UpdateLanguages();
+            RenderEnvBar();
+            FillEntityGrid();
+            var shown = FilteredEntities().Count();
+            if (!read) _log.Info($"{shown} table(s) shown from memory – nothing to read (Load / F5 reads them again).");
+            SetStatus(_entities.Count > 0 ? $"{shown} table(s) shown."
+                : notFound.Count > 0 ? "Not found: " + string.Join(", ", notFound) : "No tables found.");
+
+            // columns right away for a handful of tables, otherwise when a table is selected
+            var wanted = (all ? _entities.Values : names.Where(_entities.ContainsKey).Select(n => _entities[n])).ToList();
+            if (wanted.Count <= EagerAttributeLoadLimit)
+                await LoadAttributesAsync(wanted);
+            else
+                ShowFields();
+        }
+
 
         /// <summary>Languages of the main environment first, then the ones only installed in the others.</summary>
         private void UpdateLanguages()
@@ -708,7 +877,7 @@ namespace D365Tools.AuditManager
             RebuildLanguageMenu();
         }
 
-        private static EnvLoadResult LoadEnvironment(DataverseEnvironment env, List<string> names)
+        private static EnvLoadResult LoadEnvironment(DataverseEnvironment env, List<string> names, bool full)
         {
             var result = new EnvLoadResult { Env = env };
             try
@@ -719,6 +888,7 @@ namespace D365Tools.AuditManager
             {
                 result.Error = ex;
             }
+            if (!full) return result;
 
             try
             {
@@ -729,37 +899,7 @@ namespace D365Tools.AuditManager
                 // languages are optional – display names just stay empty
             }
 
-            result.Org = new OrgAuditInfo();
-            try
-            {
-                var query = new QueryExpression("organization")
-                {
-                    ColumnSet = new ColumnSet("organizationid", "isauditenabled", "isuseraccessauditenabled"),
-                    TopCount = 1
-                };
-                var org = env.Service.RetrieveMultiple(query).Entities.FirstOrDefault();
-                if (org != null)
-                {
-                    result.Org.OrganizationId = org.Id;
-                    result.Org.IsAuditEnabled = org.GetAttributeValue<bool>("isauditenabled");
-                    result.Org.IsUserAccessAuditEnabled = org.GetAttributeValue<bool>("isuseraccessauditenabled");
-                }
-            }
-            catch (Exception ex)
-            {
-                result.Org.Error = MetadataHelper.ErrorText(ex);
-            }
-
-            try
-            {
-                // retention exists in Dataverse online only – read separately so older versions still load
-                var org = env.Service.Retrieve("organization", result.Org.OrganizationId, new ColumnSet("auditretentionperiodv2"));
-                if (org.Contains("auditretentionperiodv2")) result.Org.RetentionDays = org.GetAttributeValue<int>("auditretentionperiodv2");
-            }
-            catch
-            {
-                result.Org.RetentionDays = null;
-            }
+            result.Org = ReadOrgAudit(env.Service);
             return result;
         }
 
@@ -773,7 +913,8 @@ namespace D365Tools.AuditManager
             var envs = _envs.ToList();
             try
             {
-                using (BeginOperation($"Loading columns of {rows.Count} table(s) …"))
+                using (BeginOperation(rows.Count == 1 ? $"Loading the columns of {rows[0].LogicalName} …" : $"Loading the columns of {rows.Count} table(s) …", ColumnArea,
+                           $"Audit setting of every column in {string.Join(", ", envs.Select(e => e.Name))}." + (rows.Count == 1 ? " You can pick another table on the left meanwhile." : "")))
                 {
                     var results = await Task.WhenAll(envs.Select(env => Task.Run(() =>
                     {
@@ -789,6 +930,7 @@ namespace D365Tools.AuditManager
                         }
                     })));
 
+                    var slice = Stopwatch.StartNew();
                     foreach (var (env, metas, error) in results)
                     {
                         if (error != null)
@@ -798,6 +940,11 @@ namespace D365Tools.AuditManager
                         }
                         foreach (var em in metas)
                         {
+                            if (slice.ElapsedMilliseconds > 40)
+                            {
+                                await Task.Delay(1); // hundreds of tables: let XrmToolBox breathe in between
+                                slice.Restart();
+                            }
                             if (!_entities.TryGetValue(em.LogicalName, out var entityRow)) continue;
                             foreach (var am in em.Attributes.Where(MetadataHelper.IsRelevantAttribute))
                             {
@@ -836,7 +983,18 @@ namespace D365Tools.AuditManager
                 }
             }
 
-            FillEntityGrid();
+            // the filters “Only differences” / “Hide locked” also look at the columns – then the list can change;
+            // otherwise only the loaded tables' rows (tooltips, ≠) – no full refill per clicked table
+            if (_btnOnlyDiff.Checked || _btnHideLocked.Checked)
+            {
+                FillEntityGrid();
+            }
+            else
+            {
+                var loaded = new HashSet<AuditEntityRow>(rows);
+                foreach (DataGridViewRow row in _gridEntities.Rows)
+                    if (row.Tag is AuditEntityRow entity && loaded.Contains(entity)) UpdateRowVisuals(_gridEntities, row);
+            }
             if (_selectedEntity != null && rows.Contains(_selectedEntity)) FillFieldGrid();
         }
 
@@ -1014,6 +1172,12 @@ namespace D365Tools.AuditManager
                     e.CellStyle.ForeColor = UiTheme.WarnText;
                     e.CellStyle.Font = UiTheme.Bold;
                     e.CellStyle.Alignment = DataGridViewContentAlignment.MiddleCenter;
+                    if (Equals(e.Value, "≠"))
+                    {
+                        e.CellStyle.BackColor = UiTheme.WarnBack;
+                        e.CellStyle.SelectionBackColor = UiTheme.SelectedOf(UiTheme.WarnBack);
+                        e.CellStyle.SelectionForeColor = UiTheme.WarnText;
+                    }
                     return;
                 case "logical":
                     e.CellStyle.Font = UiTheme.Mono;
@@ -1022,6 +1186,23 @@ namespace D365Tools.AuditManager
                 case "type":
                     e.CellStyle.ForeColor = UiTheme.TextSecondary;
                     return;
+            }
+
+            if (column.Name.StartsWith(LabelColumnPrefix, StringComparison.Ordinal))
+            {
+                // no display name in this language (e.g. only created in English): show the one of another language, greyed
+                if (!string.IsNullOrEmpty(e.Value as string) || item.Labels.Count == 0) return;
+                var fallback = item.AnyLabel(_languages);
+                if (fallback.Length == 0) return;
+                var from = item.Labels.First(p => p.Value == fallback).Key;
+                e.Value = fallback;
+                e.CellStyle.ForeColor = UiTheme.TextSecondary;
+                e.CellStyle.Font = UiTheme.Italic;
+                e.FormattingApplied = true;
+                var cell = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+                var tip = $"No display name in {Languages.Name(int.Parse(column.Name.Substring(LabelColumnPrefix.Length)))} – shown in grey: {Languages.Name(from)}.";
+                if (cell.ToolTipText != tip) cell.ToolTipText = tip;
+                return;
             }
 
             if (!(column.Tag is DataverseEnvironment env)) return;
@@ -1130,7 +1311,32 @@ namespace D365Tools.AuditManager
 
         private void RebuildSolutionMenu()
         {
-            Menus.FillSolutionMenu(_ddSolution, _solutions, _scope?.Solution, _addToSolution, SelectSolution, add => _addToSolution = add);
+            Menus.FillSolutionMenu(_ddSolution, _solutions, _scope?.Solution, _settings.ChoiceFor(PrimaryUrl)?.Solutions,
+                _addToSolution, SelectSolution, add => _addToSolution = add);
+        }
+
+        private string PrimaryUrl => _envs.FirstOrDefault(e => e.IsPrimary)?.Url;
+
+        /// <summary>Remembers the tables / solution of the main environment for the next start (nothing is loaded automatically then).</summary>
+        private void Remember(Action<ToolSettings, string> change)
+        {
+            var url = PrimaryUrl;
+            if (string.IsNullOrEmpty(url)) return;
+            change(_settings, url);
+            _settings.Save(typeof(AuditManagerPlugin));
+        }
+
+        /// <summary>Status after connecting: points to the last choice in the main environment.</summary>
+        private string ConnectedHint()
+        {
+            var choice = _settings.ChoiceFor(PrimaryUrl);
+            var last = choice != null && choice.SolutionActive && choice.Solutions.Count > 0
+                ? _solutions?.FirstOrDefault(s => s.Id == choice.Solutions[0]) : null;
+            if (last != null)
+                return $"{_envs.Count} environment(s) connected – last time you worked with the solution “{last.FriendlyName}”: Solution → Recently used. Or click Load for the tables shown.";
+            return choice?.Tables != null
+                ? $"{_envs.Count} environment(s) connected – “Tables:” shows your last choice (empty = all). Click Load."
+                : $"{_envs.Count} environment(s) connected – click Load.";
         }
 
         /// <summary>Solutions are read from the main environment (where you develop).</summary>
@@ -1146,10 +1352,12 @@ namespace D365Tools.AuditManager
             }
             catch (Exception ex)
             {
+                if (!_envs.Contains(primary)) return;
                 _log.Warn($"[{primary.Name}] Could not read the solutions: {MetadataHelper.ErrorText(ex)}");
                 _solutions = new List<SolutionInfo>();
             }
             RebuildSolutionMenu();
+            if (!_busy && _entities.Count == 0) SetStatus(ConnectedHint());
         }
 
         private async void SelectSolution(SolutionInfo solution)
@@ -1159,9 +1367,11 @@ namespace D365Tools.AuditManager
                 SetStatus("The solution can be changed once the running save has finished.");
                 return;
             }
+            if (_busy) return;
             if (solution == null)
             {
                 _scope = null;
+                Remember((s, url) => s.RememberSolution(url, null));
                 RebuildSolutionMenu();
                 RefreshGrids();
                 return;
@@ -1170,17 +1380,36 @@ namespace D365Tools.AuditManager
             if (primary == null) return;
             try
             {
-                SolutionScope scope;
-                using (BeginOperation($"Reading the components of “{solution.FriendlyName}” …"))
+                // remembered per connection – choosing the same solution again is instant
+                if (!_scopeCache.TryGetValue(solution.Id, out var scope))
                 {
-                    scope = await Task.Run(() => Solutions.ResolveScope(primary.Service, solution));
+                    var watch = Stopwatch.StartNew();
+                    using (BeginOperation($"Reading the solution “{solution.FriendlyName}” …", ContentArea,
+                               "Which tables and columns belong to it. Read once – choosing it again is instant."))
+                    {
+                        scope = await Task.Run(() => Solutions.ResolveScope(primary.Service, solution));
+                    }
+                    _scopeCache[solution.Id] = scope;
+                    _log.Info($"Solution components read in {watch.Elapsed.TotalSeconds:0.0} s.");
                 }
+                if (!_envs.Contains(primary)) return;
                 _scope = scope;
+                Remember((s, url) => s.RememberSolution(url, solution.Id));
                 _log.Info($"Solution “{solution.FriendlyName}”: {scope.Entities.Count} table(s), {scope.Attributes.Count} single column(s)"
                           + (solution.IsManaged ? " – managed: filter only." : _addToSolution ? $" – saved changes in {primary.Name} are added to it." : "."));
                 _txtFilter.Text = string.Empty;
                 RebuildSolutionMenu();
-                LoadEntities();
+                // tables read before (all, or another solution) stay – only the missing ones are read
+                if (scope.Entities.Count > 0)
+                {
+                    await LoadTablesAsync(scope.EntityNames.ToList(), false);
+                }
+                else
+                {
+                    _log.Warn($"The solution “{solution.FriendlyName}” contains no tables.");
+                    SetStatus($"The solution “{solution.FriendlyName}” contains no tables.");
+                    RefreshGrids();
+                }
             }
             catch (Exception ex)
             {
@@ -1197,6 +1426,7 @@ namespace D365Tools.AuditManager
             _changeLog.Add(new ChangeLogEntry
             {
                 Environment = change.Env.Name,
+                EnvironmentUrl = change.Env.Url,
                 Table = change.Entity.LogicalName,
                 Component = change.Attribute == null ? "Table auditing" : "Column auditing",
                 Where = change.Display,
@@ -1214,23 +1444,200 @@ namespace D365Tools.AuditManager
             {
                 _ddAuditData.DropDownItems.Add(new ToolStripMenuItem("Connect to an environment first") { Enabled = false });
             }
+            else
+            {
+                _ddAuditData.DropDownItems.Add(new ToolStripMenuItem("Export comparison (CSV)…", null, (s, e) => ExportComparison())
+                {
+                    ToolTipText = "The audit settings of the tables shown (and all their columns) in every environment side by side –\nfor documentation or sign-off. Uses the current filters (solution, search, Only differences, Hide locked)."
+                });
+                _ddAuditData.DropDownItems.Add(new ToolStripSeparator());
+            }
             foreach (var env in _envs)
             {
                 var menu = new ToolStripMenuItem(env.Name);
-                menu.DropDownItems.Add("Organization audit settings…", null, (s, e) => EditOrgSettings(env));
-                menu.DropDownItems.Add("Audit log size per table…", null, (s, e) => ShowAuditLogSize(env));
-                menu.DropDownItems.Add("Audit history of a record…", null, (s, e) => ShowRecordHistory(env));
+                menu.DropDownItems.AddRange(AuditDataItems(env));
                 _ddAuditData.DropDownItems.Add(menu);
             }
             UiTheme.ApplyMenu(_ddAuditData);
+        }
+
+        /// <summary>Asks for a file and writes the comparison report.</summary>
+        private async void ExportComparison()
+        {
+            if (_envs.Count == 0 || _entities.Count == 0)
+            {
+                MessageBox.Show(this, "Load tables first – the report contains the tables shown in the list.", "Export comparison", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!FilteredEntities().Any())
+            {
+                MessageBox.Show(this, "No tables are shown with the current filters.", "Export comparison", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string path;
+            using (var dialog = new SaveFileDialog { Filter = "CSV (Excel)|*.csv", FileName = $"AuditComparison_{DateTime.Now:yyyy-MM-dd}.csv" })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                path = dialog.FileName;
+            }
+            try
+            {
+                await ExportComparisonAsync(path);
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Export failed: " + MetadataHelper.ErrorText(ex));
+            }
+        }
+
+        /// <summary>
+        /// Writes the audit settings of the shown tables and all their columns for every environment side by side
+        /// (CSV, e.g. for documentation or sign-off). Columns not read yet are read first. Returns the number of rows.
+        /// </summary>
+        internal async Task<int> ExportComparisonAsync(string path)
+        {
+            var tables = FilteredEntities().ToList();
+            await LoadAttributesAsync(tables.Where(t => !t.AttributesLoaded).ToList());
+            var envs = _envs.ToList();
+
+            string Value(AuditRowBase item, DataverseEnvironment env)
+            {
+                var flag = item.Flag(env);
+                if (!flag.Exists) return "–";
+                return (flag.Current ? "On" : "Off") + (flag.IsDirty ? " (not saved)" : "") + (flag.CanChange ? "" : " (locked)");
+            }
+
+            string Notes(AuditRowBase item)
+            {
+                var notes = new List<string>();
+                var missing = envs.Where(e => !item.Flag(e).Exists).Select(e => e.Name).ToList();
+                if (missing.Count > 0) notes.Add("Missing in " + string.Join(", ", missing));
+                if (item is AuditAttributeRow attr)
+                {
+                    var tableOff = envs.Where(e => attr.Flag(e).Exists && attr.Flag(e).Current && !attr.Entity.Flag(e).Current).Select(e => e.Name).ToList();
+                    if (tableOff.Count > 0) notes.Add("Table not audited in " + string.Join(", ", tableOff) + " – the column setting has no effect there");
+                }
+                return string.Join("; ", notes);
+            }
+
+            IEnumerable<string> Row(AuditEntityRow table, AuditAttributeRow column)
+            {
+                AuditRowBase item = (AuditRowBase)column ?? table;
+                var cells = new List<string>
+                {
+                    table.LogicalName, table.AnyLabel(_languages),
+                    column?.LogicalName ?? "", column?.AnyLabel(_languages) ?? "",
+                    column == null ? "Table" : column.TypeName, item.IsCustom ? "Custom" : "System"
+                };
+                cells.AddRange(envs.Select(e => Value(item, e)));
+                cells.Add(item.HasDifference(envs) ? "yes" : "");
+                cells.Add(Notes(item));
+                return cells;
+            }
+
+            var header = new List<string> { "Table", "Table display name", "Column", "Column display name", "Type", "Origin" };
+            header.AddRange(envs.Select(e => $"{e.Name} ({e.Url})"));
+            header.Add("Differs");
+            header.Add("Notes");
+
+            var rows = new List<IEnumerable<string>>();
+            // organization-wide auditing first – without it nothing is audited
+            var org = envs.Select(e => _orgAudit.TryGetValue(e, out var o) && o.Error == null ? (o.IsAuditEnabled ? "On" : "Off") : "?").ToList();
+            rows.Add(new[] { "(organization)", "Organization-wide auditing", "", "", "Organization", "" }
+                .Concat(org).Concat(new[] { org.Distinct().Count() > 1 ? "yes" : "", "" }));
+            var slice = Stopwatch.StartNew();
+            foreach (var table in tables)
+            {
+                if (slice.ElapsedMilliseconds > 40)
+                {
+                    await Task.Delay(1); // thousands of columns: let XrmToolBox breathe in between
+                    slice.Restart();
+                }
+                rows.Add(Row(table, null));
+                foreach (var column in table.Attributes.Values
+                             .Where(a => _scope == null || _scope.ContainsAttribute(table.LogicalName, a.LogicalName))
+                             .Where(a => !_btnOnlyDiff.Checked || a.HasDifference(envs))
+                             .Where(a => !_btnHideLocked.Checked || !a.IsLockedEverywhere(envs))
+                             .OrderBy(a => a.LogicalName))
+                    rows.Add(Row(table, column));
+            }
+            var columns = rows.Count - 1 - tables.Count;
+            await Task.Run(() => Csv.Write(path, header, rows));
+            _log.Success($"Comparison exported: {tables.Count} table(s), {columns} column(s), {envs.Count} environment(s) → {path}");
+            return rows.Count;
+        }
+
+        /// <summary>The audit data actions of one environment (toolbar menu and the “Audit data” link on each environment chip).</summary>
+        private ToolStripItem[] AuditDataItems(DataverseEnvironment env) => new ToolStripItem[]
+        {
+            new ToolStripMenuItem("Organization audit settings…", null, (s, e) => EditOrgSettings(env)) { ToolTipText = "Auditing on/off, log user access, how long audit data is kept" },
+            new ToolStripMenuItem("Audit log size per table…", null, (s, e) => ShowAuditLogSize(env)) { ToolTipText = "How many audit records each table has" },
+            new ToolStripMenuItem("Audit history of a record…", null, (s, e) => ShowRecordHistory(env)) { ToolTipText = "Who changed what and when – for one record (ID or URL)" }
+        };
+
+        private void ShowAuditDataMenu(DataverseEnvironment env, Control anchor)
+        {
+            var menu = new ContextMenuStrip();
+            menu.Items.AddRange(AuditDataItems(env));
+            UiTheme.ApplyMenu(menu);
+            menu.Closed += (s, e) => BeginInvoke(new Action(menu.Dispose));
+            menu.Show(anchor, new Point(0, anchor.Height));
+        }
+
+        /// <summary>Organization-wide audit settings (auditing on/off, user access, retention).</summary>
+        private static OrgAuditInfo ReadOrgAudit(IOrganizationService service)
+        {
+            var info = new OrgAuditInfo();
+            try
+            {
+                var query = new QueryExpression("organization")
+                {
+                    ColumnSet = new ColumnSet("organizationid", "isauditenabled", "isuseraccessauditenabled"),
+                    TopCount = 1
+                };
+                var org = service.RetrieveMultiple(query).Entities.FirstOrDefault();
+                if (org != null)
+                {
+                    info.OrganizationId = org.Id;
+                    info.IsAuditEnabled = org.GetAttributeValue<bool>("isauditenabled");
+                    info.IsUserAccessAuditEnabled = org.GetAttributeValue<bool>("isuseraccessauditenabled");
+                }
+            }
+            catch (Exception ex)
+            {
+                info.Error = MetadataHelper.ErrorText(ex);
+                return info;
+            }
+
+            try
+            {
+                // retention exists in Dataverse online only – read separately so older versions still load
+                var org = service.Retrieve("organization", info.OrganizationId, new ColumnSet("auditretentionperiodv2"));
+                if (org.Contains("auditretentionperiodv2")) info.RetentionDays = org.GetAttributeValue<int>("auditretentionperiodv2");
+            }
+            catch
+            {
+                info.RetentionDays = null;
+            }
+            return info;
         }
 
         private async void EditOrgSettings(DataverseEnvironment env)
         {
             if (!_orgAudit.TryGetValue(env, out var org) || org.Error != null || org.OrganizationId == Guid.Empty)
             {
-                MessageBox.Show(this, "Click “Load” first – the organization settings are read with the tables.", "Organization audit settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
+                // not loaded yet (no “Load” clicked) – read just the organization settings
+                SetStatus($"Reading the organization settings of {env.Name} …");
+                org = await Task.Run(() => ReadOrgAudit(env.Service));
+                SetStatus(null);
+                if (org.Error != null || org.OrganizationId == Guid.Empty)
+                {
+                    MessageBox.Show(this, $"The organization settings of {env.Name} could not be read:\n\n{org.Error ?? "no organization record"}",
+                        "Organization audit settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                _orgAudit[env] = org;
+                RenderEnvBar();
             }
             using (var dialog = new OrgSettingsDialog(env.Name, org.IsAuditEnabled, org.IsUserAccessAuditEnabled, org.RetentionDays))
             {
@@ -1261,7 +1668,7 @@ namespace D365Tools.AuditManager
                 string error = null;
                 try
                 {
-                    using (BeginOperation($"[{env.Name}] Saving organization audit settings …"))
+                    using (BeginOperation($"[{env.Name}] Saving organization audit settings …", ContentArea, "Auditing, user access logging and retention."))
                     {
                         await Task.Run(() => env.Service.Update(update));
                     }
@@ -1281,6 +1688,7 @@ namespace D365Tools.AuditManager
                     _changeLog.Add(new ChangeLogEntry
                     {
                         Environment = env.Name,
+                        EnvironmentUrl = env.Url,
                         Table = "organization",
                         Component = "Organization setting",
                         Where = c.what,
@@ -1294,13 +1702,14 @@ namespace D365Tools.AuditManager
 
         private async void ShowAuditLogSize(DataverseEnvironment env)
         {
-            List<(string table, long count, bool more)> rows;
+            List<AuditCount> rows;
             try
             {
                 var known = _entities.Keys.ToList();
-                using (BeginOperation($"[{env.Name}] Counting audit records …"))
+                var languages = _languages.ToList();
+                using (BeginOperation($"[{env.Name}] Counting audit records …", ContentArea, "Per table – with a large audit log this can take a while."))
                 {
-                    rows = await Task.Run(() => CountAuditRecords(env.Service, known));
+                    rows = await Task.Run(() => CountAuditRecords(env.Service, known, languages));
                 }
             }
             catch (Exception ex)
@@ -1314,45 +1723,108 @@ namespace D365Tools.AuditManager
                        "Dataverse cannot count more than 50,000 records per table in one query; those are shown as “> 50,000”.",
                        new[] { "Table", "*Display name", "Audit records" }, false))
             {
-                foreach (var row in rows.OrderByDescending(r => r.more).ThenByDescending(r => r.count))
-                {
-                    var label = _entities.TryGetValue(row.table, out var entity) ? entity.AnyLabel(_languages) : string.Empty;
-                    dialog.AddRow(row, false, row.table, label, row.more ? "> 50,000" : row.count.ToString("N0"));
-                }
+                foreach (var row in rows.OrderByDescending(r => r.More).ThenByDescending(r => r.Count))
+                    dialog.AddRow(row, false, row.Table, row.Display, row.More ? "> 50,000" : row.Count.ToString("N0"));
                 dialog.AddExportButton($"audit-log-size-{env.Name}-{DateTime.Now:yyyyMMdd}.csv");
                 dialog.AddButton("Close", true, null, true);
                 dialog.ShowDialog(this);
             }
         }
 
-        /// <summary>Audit records per table – one aggregate query, or per table when there are too many records.</summary>
-        private static List<(string table, long count, bool more)> CountAuditRecords(IOrganizationService service, List<string> tables)
+        private sealed class AuditCount
         {
+            public string Table;
+            public string Display;
+            public long Count;
+            public bool More;
+        }
+
+        private sealed class TableInfo
+        {
+            public string LogicalName;
+            public string Display;
+            public bool Audited;
+        }
+
+        /// <summary>
+        /// All tables of the environment by type code – the audit log stores the table as a number (objecttypecode).
+        /// Display name: first of the shown languages that has one, otherwise any language.
+        /// </summary>
+        private static Dictionary<int, TableInfo> TablesByTypeCode(IOrganizationService service, IList<int> languages)
+        {
+            var query = new EntityQueryExpression
+            {
+                Criteria = new MetadataFilterExpression(LogicalOperator.And),
+                Properties = new MetadataPropertiesExpression("LogicalName", "ObjectTypeCode", "DisplayName", "IsAuditEnabled")
+            };
+            var response = (RetrieveMetadataChangesResponse)service.Execute(new RetrieveMetadataChangesRequest { Query = query });
+            var result = new Dictionary<int, TableInfo>();
+            foreach (var em in response.EntityMetadata.Where(e => e.ObjectTypeCode.HasValue))
+            {
+                var labels = MetadataHelper.LabelsOf(em.DisplayName);
+                result[em.ObjectTypeCode.Value] = new TableInfo
+                {
+                    LogicalName = em.LogicalName,
+                    Display = languages.Select(l => labels.TryGetValue(l, out var t) ? t : null).Concat(labels.Values)
+                        .FirstOrDefault(t => !string.IsNullOrWhiteSpace(t)) ?? string.Empty,
+                    Audited = em.IsAuditEnabled?.Value == true
+                };
+            }
+            return result;
+        }
+
+        /// <summary>Audit records per table – one aggregate query, or per table when there are too many records.</summary>
+        private static List<AuditCount> CountAuditRecords(IOrganizationService service, List<string> loadedTables, IList<int> languages)
+        {
+            Dictionary<int, TableInfo> tables;
+            try { tables = TablesByTypeCode(service, languages); }
+            catch { tables = new Dictionary<int, TableInfo>(); } // names are only a help
+            var byName = tables.Values.GroupBy(t => t.LogicalName, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
             const string all = "<fetch aggregate='true'><entity name='audit'><attribute name='objecttypecode' groupby='true' alias='table' />" +
                                "<attribute name='auditid' aggregate='count' alias='count' /></entity></fetch>";
             try
             {
-                return service.RetrieveMultiple(new FetchExpression(all)).Entities
-                    .Select(e => (Convert.ToString(e.GetAttributeValue<AliasedValue>("table")?.Value), Convert.ToInt64(e.GetAttributeValue<AliasedValue>("count")?.Value ?? 0), false))
-                    .Where(r => !string.IsNullOrEmpty(r.Item1))
-                    .ToList();
+                var result = new List<AuditCount>();
+                foreach (var e in service.RetrieveMultiple(new FetchExpression(all)).Entities)
+                {
+                    var value = e.GetAttributeValue<AliasedValue>("table")?.Value;
+                    // depending on the version the table comes as type code (OptionSetValue/int) or as logical name
+                    TableInfo info = null;
+                    var code = value is OptionSetValue option ? option.Value : value is int number ? number : (int?)null;
+                    if (code.HasValue) tables.TryGetValue(code.Value, out info);
+                    else if (value is string name) byName.TryGetValue(name, out info);
+                    e.FormattedValues.TryGetValue("table", out var formatted);
+                    result.Add(new AuditCount
+                    {
+                        Table = info?.LogicalName ?? (value as string) ?? (code.HasValue ? $"type code {code}" : "?"),
+                        Display = info?.Display ?? formatted ?? string.Empty,
+                        Count = Convert.ToInt64(e.GetAttributeValue<AliasedValue>("count")?.Value ?? 0)
+                    });
+                }
+                return result;
             }
             catch (Exception ex) when (IsAggregateLimit(ex))
             {
-                var result = new List<(string, long, bool)>();
-                foreach (var table in tables)
+                // too many audit records for one aggregate: count per table (tables with auditing on + the loaded ones)
+                var names = tables.Values.Where(t => t.Audited).Select(t => t.LogicalName)
+                    .Concat(loadedTables).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                var result = new List<AuditCount>();
+                foreach (var table in names)
                 {
                     var one = "<fetch aggregate='true'><entity name='audit'><attribute name='auditid' aggregate='count' alias='count' />" +
                               $"<filter><condition attribute='objecttypecode' operator='eq' value='{table}' /></filter></entity></fetch>";
+                    var row = new AuditCount { Table = table, Display = byName.TryGetValue(table, out var info) ? info.Display : string.Empty };
                     try
                     {
-                        var count = Convert.ToInt64(service.RetrieveMultiple(new FetchExpression(one)).Entities.FirstOrDefault()?.GetAttributeValue<AliasedValue>("count")?.Value ?? 0);
-                        result.Add((table, count, false));
+                        row.Count = Convert.ToInt64(service.RetrieveMultiple(new FetchExpression(one)).Entities.FirstOrDefault()?.GetAttributeValue<AliasedValue>("count")?.Value ?? 0);
                     }
                     catch (Exception inner) when (IsAggregateLimit(inner))
                     {
-                        result.Add((table, 50000, true));
+                        row.Count = 50000;
+                        row.More = true;
                     }
+                    if (row.Count > 0) result.Add(row);
                 }
                 return result;
             }
@@ -1378,12 +1850,13 @@ namespace D365Tools.AuditManager
             }
 
             var target = new EntityReference(table, Guid.Parse(id.Value));
+            var languages = _languages.ToList();
             List<string[]> rows;
             try
             {
-                using (BeginOperation($"[{env.Name}] Reading audit history of {table} {target.Id} …"))
+                using (BeginOperation($"[{env.Name}] Reading the audit history …", ContentArea, $"{table} {target.Id}"))
                 {
-                    rows = await Task.Run(() => RecordHistory(env.Service, target));
+                    rows = await Task.Run(() => RecordHistory(env.Service, target, ColumnNames(env.Service, target.LogicalName, languages)));
                 }
             }
             catch (Exception ex)
@@ -1395,7 +1868,7 @@ namespace D365Tools.AuditManager
             using (var dialog = new GridDialog($"Audit history – {table} {target.Id} – {env.Name}",
                        rows.Count == 0 ? "No audit records for this record (auditing off, record new, or records already deleted by retention)."
                                        : $"{rows.Count} change(s), newest first. Values are shown as Dynamics formats them.",
-                       new[] { "Changed on", "Changed by", "Action", "Column", "*Old value", "*New value" }, false))
+                       new[] { "Changed on", "Changed by", "Action", "Column", "Logical name", "*Old value", "*New value" }, false))
             {
                 foreach (var row in rows) dialog.AddRow(row, false, row);
                 dialog.AddExportButton($"audit-history-{table}-{target.Id}.csv");
@@ -1404,12 +1877,59 @@ namespace D365Tools.AuditManager
             }
         }
 
-        private static List<string[]> RecordHistory(IOrganizationService service, EntityReference target)
+        /// <summary>
+        /// Column display names of a table: the first of the shown languages that has one, otherwise any language
+        /// (some columns only have a name in e.g. English), otherwise empty.
+        /// </summary>
+        internal sealed class TableColumns
+        {
+            /// <summary>Logical name → display name (empty if the column has no name in any language).</summary>
+            public readonly Dictionary<string, string> Names = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            /// <summary>Column number (used in the audit record's attribute mask) → logical name.</summary>
+            public readonly Dictionary<int, string> ByNumber = new Dictionary<int, string>();
+        }
+
+        internal static TableColumns ColumnNames(IOrganizationService service, string table, IList<int> languages)
+        {
+            var result = new TableColumns();
+            try
+            {
+                var query = new EntityQueryExpression
+                {
+                    Criteria = new MetadataFilterExpression(LogicalOperator.And),
+                    Properties = new MetadataPropertiesExpression("LogicalName", "Attributes"),
+                    AttributeQuery = new AttributeQueryExpression { Properties = new MetadataPropertiesExpression("LogicalName", "DisplayName", "ColumnNumber") }
+                };
+                query.Criteria.Conditions.Add(new MetadataConditionExpression("LogicalName", MetadataConditionOperator.Equals, table));
+                var response = (RetrieveMetadataChangesResponse)service.Execute(new RetrieveMetadataChangesRequest { Query = query });
+                foreach (var am in response.EntityMetadata.SelectMany(e => e.Attributes ?? new AttributeMetadata[0]))
+                {
+                    var labels = MetadataHelper.LabelsOf(am.DisplayName);
+                    result.Names[am.LogicalName] = languages.Select(l => labels.TryGetValue(l, out var t) ? t : null)
+                        .Concat(labels.Values)
+                        .FirstOrDefault(t => !string.IsNullOrWhiteSpace(t)) ?? string.Empty;
+                    if (am.ColumnNumber.HasValue && !result.ByNumber.ContainsKey(am.ColumnNumber.Value))
+                        result.ByNumber[am.ColumnNumber.Value] = am.LogicalName;
+                }
+            }
+            catch
+            {
+                // names are only a help – the history still shows the logical names
+            }
+            return result;
+        }
+
+        internal static List<string[]> RecordHistory(IOrganizationService service, EntityReference target, TableColumns columns)
         {
             var response = (Microsoft.Crm.Sdk.Messages.RetrieveRecordChangeHistoryResponse)service.Execute(
                 new Microsoft.Crm.Sdk.Messages.RetrieveRecordChangeHistoryRequest { Target = target, PagingInfo = new PagingInfo { Count = 5000, PageNumber = 1 } });
+            var details = response.AuditDetailCollection.AuditDetails;
+            var masks = AttributeMasks(service, details);
+
+            string Display(string name) => columns.Names.TryGetValue(name, out var n) && n.Length > 0 ? n : name;
+
             var rows = new List<string[]>();
-            foreach (var detail in response.AuditDetailCollection.AuditDetails)
+            foreach (var detail in details)
             {
                 var record = detail.AuditRecord;
                 var when = record.GetAttributeValue<DateTime>("createdon").ToLocalTime().ToString("g");
@@ -1421,14 +1941,72 @@ namespace D365Tools.AuditManager
                         .Union(attributes.OldValue?.Attributes.Keys ?? Enumerable.Empty<string>())
                         .Distinct().OrderBy(n => n);
                     foreach (var name in names)
-                        rows.Add(new[] { when, user, action, name, FormatValue(attributes.OldValue, name), FormatValue(attributes.NewValue, name) });
+                    {
+                        rows.Add(new[] { when, user, action, Display(name), name, FormatValue(attributes.OldValue, name), FormatValue(attributes.NewValue, name) });
+                    }
+                    continue;
                 }
-                else
+
+                // e.g. “Attribute Audit Started/Stopped”: no values, the affected columns are only in the attribute mask (column numbers)
+                masks.TryGetValue(record.Id, out var mask);
+                if (string.IsNullOrEmpty(mask)) mask = record.GetAttributeValue<string>("attributemask");
+                var masked = MaskedColumns(mask, columns);
+                if (masked.Count == 0)
                 {
-                    rows.Add(new[] { when, user, action, string.Empty, string.Empty, string.Empty });
+                    rows.Add(new[] { when, user, action, string.Empty, string.Empty, string.Empty, string.Empty });
+                    continue;
+                }
+                foreach (var name in masked)
+                {
+                    rows.Add(new[] { when, user, action, Display(name), name, string.Empty, string.Empty });
                 }
             }
             return rows;
+        }
+
+        /// <summary>
+        /// Attribute masks of audit records that have no old/new values. The change history does not always return
+        /// the mask, so it is read with one query for those records.
+        /// </summary>
+        private static Dictionary<Guid, string> AttributeMasks(IOrganizationService service, IEnumerable<Microsoft.Crm.Sdk.Messages.AuditDetail> details)
+        {
+            var result = new Dictionary<Guid, string>();
+            var missing = details
+                .Where(d => !(d is Microsoft.Crm.Sdk.Messages.AttributeAuditDetail a && (a.NewValue != null || a.OldValue != null)))
+                .Select(d => d.AuditRecord)
+                .Where(r => r != null && r.Id != Guid.Empty && string.IsNullOrEmpty(r.GetAttributeValue<string>("attributemask")))
+                .Select(r => r.Id).Distinct().ToList();
+            for (var i = 0; i < missing.Count; i += 200)
+            {
+                try
+                {
+                    var query = new QueryExpression("audit") { ColumnSet = new ColumnSet("attributemask") };
+                    query.Criteria.AddCondition("auditid", ConditionOperator.In, missing.Skip(i).Take(200).Cast<object>().ToArray());
+                    foreach (var audit in service.RetrieveMultiple(query).Entities)
+                    {
+                        result[audit.Id] = audit.GetAttributeValue<string>("attributemask");
+                    }
+                }
+                catch
+                {
+                    // names are only a help – the row is still shown without a column
+                }
+            }
+            return result;
+        }
+
+        /// <summary>Attribute mask “,45,46,” (column numbers) → logical names; unknown numbers as “#45”.</summary>
+        internal static List<string> MaskedColumns(string mask, TableColumns columns)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(mask)) return result;
+            foreach (var part in mask.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!int.TryParse(part.Trim(), out var number)) continue;
+                var name = columns.ByNumber.TryGetValue(number, out var logical) ? logical : "#" + number;
+                if (!result.Contains(name)) result.Add(name);
+            }
+            return result;
         }
 
         private static string FormatValue(Entity entity, string name)
@@ -1631,10 +2209,10 @@ namespace D365Tools.AuditManager
 
             var total = changes.Count + (publish ? groups.Count : 0);
             int done = 0, failed = 0;
-            _progress.Style = ProgressBarStyle.Blocks;
-            _progress.Maximum = Math.Max(1, total);
-            _progress.Value = 0;
-            _progress.Visible = true;
+            // coloured strip under the environments: obvious that a save runs, and that you can keep working
+            var where = string.Join(", ", groups.Select(g => g.Key.Name));
+            var activity = _activity.Begin($"Saving {changes.Count} change(s) in {where} … you can keep working.", true, out var report);
+            report($"Saving in {where}: 0 of {total} step(s) … you can keep working.", 0, Math.Max(1, total));
 
             var progress = new Progress<SaveProgress>(p =>
             {
@@ -1642,17 +2220,16 @@ namespace D365Tools.AuditManager
                 if (!p.IsStep)
                 {
                     _lblStatus.Text = p.Message;
+                    report(p.Message, done, Math.Max(1, total));
                     if (p.Success) _log.Info(p.Message); else _log.Error(p.Message);
                     return;
                 }
                 done++;
                 if (!p.Success) failed++;
-                _progress.Value = Math.Min(done, _progress.Maximum);
                 _lblStatus.Text = $"Saving {done}/{total} – {p.Message}  (you can keep working)";
+                report($"Saving {done} of {total} – {p.Message}   (you can keep working)", done, Math.Max(1, total));
                 if (p.Success) _log.Success(p.Message); else _log.Error(p.Message);
-                UpdatePendingCount();
-                _gridEntities.Invalidate();
-                _gridFields.Invalidate();
+                if (!_visualTimer.Enabled) _visualTimer.Start(); // pending count + repaint, coalesced
             });
 
             var sw = Stopwatch.StartNew();
@@ -1673,7 +2250,7 @@ namespace D365Tools.AuditManager
                 await Task.Yield();
                 foreach (var change in changes) change.Flag.SavingValue = null;
                 _saving = false;
-                _progress.Visible = false;
+                activity.Dispose();
                 RefreshVisuals();
                 UpdatePendingCount();
                 UpdateCommandState();
@@ -1821,27 +2398,32 @@ namespace D365Tools.AuditManager
 
         #region Status
 
-        private IDisposable BeginOperation(string message)
+        /// <summary>
+        /// A running action: status bar + either an overlay over <paramref name="cover"/> (that area waits for it)
+        /// or the coloured activity strip under the environments.
+        /// </summary>
+        private Operation BeginOperation(string message, Control cover = null, string detail = null)
         {
+            if (IsDisposed) return new Operation(null, null); // tool closed while something was still running
             _operations++;
             SetStatus(message);
-            if (!_saving)
-            {
-                _progress.Style = ProgressBarStyle.Marquee;
-                _progress.Visible = true;
-            }
             UpdateCommandState();
-            return new ActionDisposable(() =>
-            {
-                _operations--;
-                if (_operations == 0 && !_saving)
+            var overlay = cover != null ? BusyOverlay.Cover(cover, message, detail ?? "Please wait …") : null;
+            var activity = cover == null ? _activity.Begin(message) : null;
+            return new Operation(
+                text =>
                 {
-                    _progress.Visible = false;
-                    _progress.Style = ProgressBarStyle.Blocks;
-                    SetStatus("Ready.");
-                }
-                UpdateCommandState();
-            });
+                    overlay?.Update(text);
+                    activity?.Update(message + "  " + text);
+                },
+                () =>
+                {
+                    overlay?.Dispose();
+                    activity?.Dispose();
+                    _operations--;
+                    if (_operations == 0 && !_saving) SetStatus("Ready.");
+                    UpdateCommandState();
+                });
         }
 
         private void SetStatus(string text)

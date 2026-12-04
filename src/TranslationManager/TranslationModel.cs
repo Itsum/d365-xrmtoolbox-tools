@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-namespace D365Tools.TranslationManager
+namespace Itsum.TranslationManager
 {
     internal enum ItemKind
     {
@@ -144,7 +144,19 @@ namespace D365Tools.TranslationManager
         public bool IsSaving(int lcid) =>
             Snapshot != null && Snapshot.TryGetValue(lcid, out var value) && string.Equals(value, Get(lcid), StringComparison.Ordinal);
         public List<int> DirtyLanguages => Current.Keys.Union(Original.Keys).Where(IsDirty).ToList();
-        public bool Dirty => Current.Keys.Union(Original.Keys).Any(IsDirty);
+        /// <summary>Any language changed. Allocation-free – it is asked for every loaded text on every edit/save step.</summary>
+        public bool Dirty
+        {
+            get
+            {
+                if (IsInfoOnly) return false;
+                foreach (var pair in Current)
+                    if (!string.Equals(pair.Value, GetOriginal(pair.Key), StringComparison.Ordinal)) return true;
+                foreach (var pair in Original)
+                    if (!Current.ContainsKey(pair.Key) && !string.Equals(string.Empty, pair.Value, StringComparison.Ordinal)) return true;
+                return false;
+            }
+        }
 
         public void Load(Dictionary<int, string> labels)
         {
@@ -175,9 +187,14 @@ namespace D365Tools.TranslationManager
         public bool Matches(string search)
         {
             if (string.IsNullOrWhiteSpace(search)) return true;
-            return new[] { Info1, Info2, Info3, Attribute, FormName, ElementName, ViewName, RelationshipName }.Concat(Current.Values)
-                .Any(v => v != null && v.IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0);
+            if (Has(Info1, search) || Has(Info2, search) || Has(Info3, search) || Has(Attribute, search) || Has(FormName, search)
+                || Has(ElementName, search) || Has(ViewName, search) || Has(RelationshipName, search)) return true;
+            foreach (var value in Current.Values)
+                if (Has(value, search)) return true;
+            return false;
         }
+
+        private static bool Has(string value, string search) => value != null && value.IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     internal sealed class EntityTranslations
@@ -210,19 +227,61 @@ namespace D365Tools.TranslationManager
         /// <summary>Everything that belongs to a column besides its display name, filtered by the kinds the user wants to see.</summary>
         public List<TranslationItem> OccurrencesOf(string attribute, ICollection<Occurrence> visible)
         {
-            var list = new List<TranslationItem>();
-            if (visible.Contains(Occurrence.Description))
-                list.AddRange(FieldItems.Where(i => i.Kind == ItemKind.AttributeDescription && i.Attribute == attribute));
-            if (visible.Contains(Occurrence.Choices))
-                list.AddRange(OptionItems.Where(i => i.Attribute == attribute || i.UsedByAttributes.Contains(attribute)));
-            if (visible.Contains(Occurrence.Relationship))
-                list.AddRange(RelationshipItems.Where(i => i.Attribute == attribute));
-            if (visible.Contains(Occurrence.Forms))
-                list.AddRange(FormItems.Where(i => i.Kind == ItemKind.FormCell && i.Attribute == attribute));
-            if (visible.Contains(Occurrence.Views))
-                list.AddRange(ViewItems.Where(i => i.Attribute == attribute));
-            return list;
+            if (attribute == null || !ByAttribute().TryGetValue(attribute, out var all)) return new List<TranslationItem>();
+            return all.Where(i => i.OccurrenceKind.HasValue && visible.Contains(i.OccurrenceKind.Value)).ToList();
         }
+
+        private Dictionary<string, List<TranslationItem>> _byAttribute;
+        private int _indexedCount = -1;
+
+        /// <summary>
+        /// Column → places it appears (description, choices, relationship, forms, views – in this order).
+        /// Built once per table: scanning all forms/views for every column took seconds on big tables.
+        /// </summary>
+        private Dictionary<string, List<TranslationItem>> ByAttribute()
+        {
+            var count = FieldItems.Count + OptionItems.Count + RelationshipItems.Count + FormItems.Count + ViewItems.Count;
+            if (_byAttribute != null && count == _indexedCount) return _byAttribute;
+
+            var index = new Dictionary<string, List<TranslationItem>>();
+            void Add(string attribute, TranslationItem item)
+            {
+                if (attribute == null) return;
+                if (!index.TryGetValue(attribute, out var list)) index[attribute] = list = new List<TranslationItem>();
+                if (list.Count == 0 || list[list.Count - 1] != item) list.Add(item);
+            }
+            foreach (var i in FieldItems.Where(i => i.Kind == ItemKind.AttributeDescription)) Add(i.Attribute, i);
+            foreach (var i in OptionItems)
+            {
+                Add(i.Attribute, i);
+                foreach (var used in i.UsedByAttributes) Add(used, i);
+            }
+            foreach (var i in RelationshipItems) Add(i.Attribute, i);
+            foreach (var i in FormItems.Where(i => i.Kind == ItemKind.FormCell)) Add(i.Attribute, i);
+            foreach (var i in ViewItems) Add(i.Attribute, i);
+
+            _byAttribute = index;
+            _indexedCount = count;
+            return index;
+        }
+    }
+
+    /// <summary>
+    /// One row of a detail tab. The grids run in VirtualMode and read their cells from these rows –
+    /// no grid row objects are created, so tables with thousands of form labels open instantly.
+    /// </summary>
+    internal sealed class DetailRow
+    {
+        public TranslationItem Item;
+
+        /// <summary>Set for a row under an expanded column (a place where that column appears).</summary>
+        public TranslationItem Parent;
+
+        /// <summary>Number of places a column appears (columns only; -1 = no expander).</summary>
+        public int Occurrences = -1;
+
+        public bool Expanded;
+        public bool IsChild => Parent != null;
     }
 
     internal sealed class EntityListItem

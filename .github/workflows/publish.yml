@@ -1,11 +1,15 @@
-# Publishes both tools to nuget.org (→ XrmToolBox Tool Library) with NuGet trusted publishing – no API key stored.
+# Publishes Itsum tools to nuget.org (→ XrmToolBox Tool Library) with NuGet trusted publishing – no API key stored.
 #
-# Release a new version:
-#   1. Raise <Version> in Directory.Build.props (4 parts, must not end with .0), commit and push.
-#   2. On GitHub: Releases → "Draft a new release" → tag v<Version> (e.g. v1.2026.12.1) → Publish release.
-#   This workflow then builds, checks (pack.ps1) and pushes both packages.
+# Every tool has its own version and is released on its own (a new version of one tool shows no update for the others):
+#   1. Raise <Version> in src/<Tool>/<Tool>.csproj (4 parts, must not end with .0), write the <releaseNotes>
+#      in src/<Tool>/<Tool>.nuspec, commit and push.
+#   2. On GitHub: Releases → "Draft a new release" → tag <Tool>-v<Version> (e.g. AuditManager-v1.2026.12.3) → Publish release.
+#   This workflow then builds, checks (pack.ps1) and pushes only that tool's package.
 #
-# nuget.org policy (Account → Trusted Publishing): owner itsum, repository Itsum/d365-xrmtoolbox-tools, workflow file publish.yml.
+#   Tag v<Version> (e.g. v1.2026.12.3) publishes every tool whose <Version> is exactly that – e.g. after a change in src/Shared.
+#   "Run workflow" (manual): enter a tool (folder name under src) or leave it empty for all; versions already on nuget.org are skipped.
+#
+# nuget.org policy (Account → Trusted Publishing): owner itsum, repository Itsum/xrmtoolbox-tools, workflow file publish.yml.
 
 name: Publish to NuGet
 
@@ -13,6 +17,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tool:
+        description: 'Tool to publish (folder name under src, e.g. AuditManager) – empty = all tools'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -28,21 +37,43 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Release tag must match the version
-        if: github.event_name == 'release'
+      - name: Which tools – the release tag must match their version
+        id: tools
         shell: pwsh
         env:
           TAG: ${{ github.event.release.tag_name }}
+          TOOL: ${{ github.event.inputs.tool }}
         run: |
-          [xml]$props = Get-Content Directory.Build.props
-          $version = ($props.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
-          $tag = $env:TAG.TrimStart('v')
-          if ($tag -ne $version) { throw "Release tag '$env:TAG' does not match <Version>$version</Version> in Directory.Build.props" }
-          Write-Host "Publishing version $version"
+          . ./tools/ToolProjects.ps1
+          $all = @(Get-ToolProject -Root $PWD)
+          $list = ($all | ForEach-Object { "$($_.Name) $($_.Version)" }) -join ', '
+          if ($env:GITHUB_EVENT_NAME -eq 'release') {
+            if ($env:TAG -match '^(?<tool>[A-Za-z0-9]+)-v(?<version>\d+(\.\d+){3})$') {
+              $version = $Matches['version']
+              $selected = @(Get-ToolProject -Root $PWD -Name $Matches['tool'])
+              if ($selected[0].Version -ne $version) {
+                throw "Release tag '$env:TAG' does not match <Version>$($selected[0].Version)</Version> in src/$($selected[0].Name)/$($selected[0].Name).csproj"
+              }
+            }
+            elseif ($env:TAG -match '^v(?<version>\d+(\.\d+){3})$') {
+              $version = $Matches['version']
+              $selected = @($all | Where-Object { $_.Version -eq $version })
+              if ($selected.Count -eq 0) { throw "No tool has <Version>$version</Version>. Tools: $list" }
+            }
+            else {
+              throw "Release tag '$env:TAG': use <Tool>-v<Version> (e.g. $($all[0].Name)-v$($all[0].Version)) or v<Version>. Tools: $list"
+            }
+          }
+          elseif ($env:TOOL) { $selected = @(Get-ToolProject -Root $PWD -Name $env:TOOL) }
+          else { $selected = $all }
+          foreach ($t in $selected) { Write-Host "Publishing $($t.Name) $($t.Version)" }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "names=$(($selected | ForEach-Object Name) -join ',')"
 
       - name: Build, pack and check against the Tool Library checklist
         shell: powershell
-        run: .\pack.ps1 -CheckUrls
+        env:
+          TOOLS: ${{ steps.tools.outputs.names }}
+        run: .\pack.ps1 -Tool ($env:TOOLS -split ',') -CheckUrls
 
       - name: NuGet login (trusted publishing)
         id: login

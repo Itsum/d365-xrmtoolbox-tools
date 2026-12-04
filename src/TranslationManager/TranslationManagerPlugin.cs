@@ -2,10 +2,10 @@ using System.ComponentModel.Composition;
 using XrmToolBox.Extensibility;
 using XrmToolBox.Extensibility.Interfaces;
 
-namespace D365Tools.TranslationManager
+namespace Itsum.TranslationManager
 {
     [Export(typeof(IXrmToolBoxPlugin)),
-     ExportMetadata("Name", "D365 Translation Manager"),
+     ExportMetadata("Name", "Itsum Translation Manager"),
      ExportMetadata("Description", "Edit display names, descriptions, choice labels and form labels in all installed languages. Explains what you change and where; saves in the background and publishes only what changed."),
      ExportMetadata("SmallImageBase64", PluginIcons.Small),
      ExportMetadata("BigImageBase64", PluginIcons.Big),

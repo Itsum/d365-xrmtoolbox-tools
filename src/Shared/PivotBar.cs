@@ -1,9 +1,9 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Windows.Forms;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     /// <summary>Flat tab header (fully themeable, unlike the WinForms TabControl).</summary>
     internal sealed class PivotBar : FlowLayoutPanel
@@ -17,7 +17,7 @@ namespace D365Tools.Shared
         public PivotBar()
         {
             Dock = DockStyle.Top;
-            Height = 38;
+            Height = 42;
             Padding = new Padding(6, 4, 6, 0);
             WrapContents = false;
             DoubleBuffered = true;
@@ -30,7 +30,7 @@ namespace D365Tools.Shared
             {
                 Text = text,
                 AutoSize = true,
-                Height = 30,
+                Height = 34,
                 FlatStyle = FlatStyle.Flat,
                 Margin = new Padding(0, 0, 4, 4),
                 Padding = new Padding(6, 0, 6, 0),

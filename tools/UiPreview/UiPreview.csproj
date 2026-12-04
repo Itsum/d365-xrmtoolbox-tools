@@ -13,7 +13,7 @@
     <TargetFramework>net48</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>latest</LangVersion>
-    <RootNamespace>D365Tools.UiPreview</RootNamespace>
+    <RootNamespace>Itsum.UiPreview</RootNamespace>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
@@ -29,8 +29,8 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\Shared\**\*.cs" LinkBase="Shared" />
-    <Compile Include="..\..\src\D365AuditManager\**\*.cs" Exclude="..\..\src\D365AuditManager\obj\**;..\..\src\D365AuditManager\bin\**" LinkBase="Audit" />
-    <Compile Include="..\..\src\D365TranslationManager\**\*.cs" Exclude="..\..\src\D365TranslationManager\obj\**;..\..\src\D365TranslationManager\bin\**" LinkBase="Translation" />
+    <Compile Include="..\..\src\AuditManager\**\*.cs" Exclude="..\..\src\AuditManager\obj\**;..\..\src\AuditManager\bin\**" LinkBase="Audit" />
+    <Compile Include="..\..\src\TranslationManager\**\*.cs" Exclude="..\..\src\TranslationManager\obj\**;..\..\src\TranslationManager\bin\**" LinkBase="Translation" />
   </ItemGroup>
 
 </Project>

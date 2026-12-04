@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     public enum ThemeMode
     {
@@ -42,25 +42,25 @@ namespace D365Tools.Shared
             Accent = Color.FromArgb(0, 120, 212),
             Surface = Color.White,
             SurfaceAlt = Color.FromArgb(250, 249, 248),
-            HeaderBack = Color.FromArgb(243, 242, 241),
+            HeaderBack = Color.FromArgb(235, 233, 231),
             Border = Color.FromArgb(225, 223, 221),
             Input = Color.White,
             TextPrimary = Color.FromArgb(32, 31, 30),
             TextSecondary = Color.FromArgb(96, 94, 92),
             TextDisabled = Color.FromArgb(161, 159, 157),
-            OnBack = Color.FromArgb(223, 246, 221),
+            OnBack = Color.FromArgb(200, 238, 196),
             OnText = Color.FromArgb(16, 124, 16),
-            PendingBack = Color.FromArgb(255, 241, 196),
-            MissingBack = Color.FromArgb(237, 235, 233),
-            MissingTranslationBack = Color.FromArgb(253, 238, 239),
-            ErrorBack = Color.FromArgb(253, 231, 233),
+            PendingBack = Color.FromArgb(255, 226, 140),
+            MissingBack = Color.FromArgb(225, 223, 221),
+            MissingTranslationBack = Color.FromArgb(252, 218, 222),
+            ErrorBack = Color.FromArgb(248, 196, 202),
             ErrorText = Color.FromArgb(164, 38, 44),
             WarnText = Color.FromArgb(202, 80, 16),
-            WarnBack = Color.FromArgb(253, 236, 222),
-            SelectionBack = Color.FromArgb(222, 236, 249),
+            WarnBack = Color.FromArgb(255, 222, 190),
+            SelectionBack = Color.FromArgb(199, 224, 246),
             ExplainBack = Color.FromArgb(239, 246, 252),
             PrimaryText = Color.White,
-            SavingBack = Color.FromArgb(226, 230, 250)
+            SavingBack = Color.FromArgb(206, 216, 252)
         };
 
         private static readonly Palette DarkPalette = new Palette
@@ -74,19 +74,19 @@ namespace D365Tools.Shared
             TextPrimary = Color.FromArgb(243, 242, 241),
             TextSecondary = Color.FromArgb(190, 188, 186),
             TextDisabled = Color.FromArgb(121, 119, 117),
-            OnBack = Color.FromArgb(28, 60, 32),
+            OnBack = Color.FromArgb(30, 78, 38),
             OnText = Color.FromArgb(108, 203, 95),
-            PendingBack = Color.FromArgb(84, 70, 18),
+            PendingBack = Color.FromArgb(110, 88, 14),
             MissingBack = Color.FromArgb(52, 52, 52),
-            MissingTranslationBack = Color.FromArgb(74, 36, 42),
-            ErrorBack = Color.FromArgb(96, 30, 34),
+            MissingTranslationBack = Color.FromArgb(92, 38, 48),
+            ErrorBack = Color.FromArgb(120, 32, 38),
             ErrorText = Color.FromArgb(241, 112, 123),
             WarnText = Color.FromArgb(247, 163, 92),
-            WarnBack = Color.FromArgb(70, 45, 20),
+            WarnBack = Color.FromArgb(92, 56, 20),
             SelectionBack = Color.FromArgb(38, 79, 120),
             ExplainBack = Color.FromArgb(27, 42, 56),
             PrimaryText = Color.White,
-            SavingBack = Color.FromArgb(44, 50, 88)
+            SavingBack = Color.FromArgb(48, 60, 116)
         };
 
         private static Palette _p = LightPalette;
@@ -122,10 +122,11 @@ namespace D365Tools.Shared
         /// <summary>Cell is being written right now (background save).</summary>
         public static Color SavingBack => _p.SavingBack;
 
-        public static readonly Font Regular = new Font("Segoe UI", 9F);
-        public static readonly Font Bold = new Font("Segoe UI Semibold", 9F);
-        public static readonly Font Title = new Font("Segoe UI Semibold", 10.5F);
-        public static readonly Font Mono = new Font("Consolas", 9F);
+        public static readonly Font Regular = new Font("Segoe UI", 10F);
+        public static readonly Font Bold = new Font("Segoe UI Semibold", 10F);
+        public static readonly Font Title = new Font("Segoe UI Semibold", 12F);
+        public static readonly Font Mono = new Font("Consolas", 10F);
+        public static readonly Font Italic = new Font("Segoe UI", 10F, FontStyle.Italic);
 
         public static void SetMode(ThemeMode mode)
         {
@@ -176,6 +177,12 @@ namespace D365Tools.Shared
             {
                 case PivotBar pivot:
                     pivot.ApplyColors();
+                    return;
+                case AreaCover cover:
+                    cover.ApplyColors();
+                    return;
+                case ActivityBar activity:
+                    activity.ApplyColors();
                     return;
                 case DataGridView grid:
                     ApplyGrid(grid);
@@ -266,6 +273,15 @@ namespace D365Tools.Shared
         /// <summary>Re-applies colours to a (re)built menu.</summary>
         public static void ApplyMenu(ToolStripItem item) => ApplyItem(item);
 
+        /// <summary>Colours of a context menu.</summary>
+        public static void ApplyMenu(ToolStripDropDown menu)
+        {
+            menu.BackColor = SurfaceAlt;
+            menu.ForeColor = TextPrimary;
+            menu.Renderer = new ThemedRenderer();
+            foreach (ToolStripItem item in menu.Items) ApplyItem(item);
+        }
+
         private static void ApplyItem(ToolStripItem item)
         {
             if (Equals(item.Tag, UiRole.Primary))
@@ -278,13 +294,18 @@ namespace D365Tools.Shared
                 item.ForeColor = TextPrimary;
             }
 
+            if (item is ToolStripControlHost host && host.Control is ColorLegend legend)
+            {
+                legend.ApplyColors();
+            }
             if (item is ToolStripTextBox tb)
             {
                 tb.BackColor = Input;
                 tb.ForeColor = TextPrimary;
                 tb.BorderStyle = BorderStyle.FixedSingle;
             }
-            if (item is ToolStripDropDownItem dd)
+            // a leaf menu item has no drop-down – reading .DropDown would create one (and a renderer) for every item
+            if (item is ToolStripDropDownItem dd && (dd.HasDropDownItems || !(dd is ToolStripMenuItem)))
             {
                 dd.DropDown.BackColor = SurfaceAlt;
                 dd.DropDown.ForeColor = TextPrimary;
@@ -341,10 +362,10 @@ namespace D365Tools.Shared
             grid.ColumnHeadersDefaultCellStyle.Font = Bold;
             grid.ColumnHeadersDefaultCellStyle.Padding = new Padding(4, 0, 4, 0);
             grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
-            grid.ColumnHeadersHeight = 34;
+            grid.ColumnHeadersHeight = 36;
             grid.DefaultCellStyle.Font = Regular;
             grid.DefaultCellStyle.Padding = new Padding(4, 0, 4, 0);
-            grid.RowTemplate.Height = 26;
+            grid.RowTemplate.Height = 28;
             grid.Font = Regular;
             grid.ShowCellToolTips = true;
             typeof(DataGridView).InvokeMember("DoubleBuffered",

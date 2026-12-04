@@ -7,7 +7,7 @@ using Microsoft.Xrm.Sdk.Messages;
 using Microsoft.Xrm.Sdk.Metadata.Query;
 using Microsoft.Xrm.Sdk.Query;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     internal sealed class SolutionInfo
     {
@@ -122,24 +122,40 @@ namespace D365Tools.Shared
 
             if (attributeIds.Count > 0)
             {
-                var attributeQuery = new EntityQueryExpression
-                {
-                    Properties = new MetadataPropertiesExpression("LogicalName", "Attributes"),
-                    AttributeQuery = new AttributeQueryExpression
-                    {
-                        Criteria = new MetadataFilterExpression(LogicalOperator.And),
-                        Properties = new MetadataPropertiesExpression("LogicalName", "MetadataId")
-                    }
-                };
-                attributeQuery.AttributeQuery.Criteria.Conditions.Add(new MetadataConditionExpression("MetadataId", MetadataConditionOperator.In, attributeIds.ToArray()));
-                var response = (RetrieveMetadataChangesResponse)service.Execute(new RetrieveMetadataChangesRequest { Query = attributeQuery });
-                foreach (var em in response.EntityMetadata.Where(e => e.Attributes != null && e.Attributes.Length > 0))
-                {
-                    if (!scope.Entities.ContainsKey(em.LogicalName)) scope.Entities[em.LogicalName] = false;
-                    foreach (var am in em.Attributes) scope.Attributes.Add(em.LogicalName + "." + am.LogicalName);
-                }
+                // Fast: look only in the solution's own tables (a single column normally comes with its table as "shell").
+                // Searching every table of the environment took a long time in large orgs – only done for leftovers.
+                var unresolved = new HashSet<Guid>(attributeIds);
+                if (scope.Entities.Count > 0) ResolveAttributes(service, scope, scope.Entities.Keys.ToArray(), unresolved);
+                if (unresolved.Count > 0) ResolveAttributes(service, scope, null, unresolved);
             }
             return scope;
+        }
+
+        private static void ResolveAttributes(IOrganizationService service, SolutionScope scope, string[] tables, HashSet<Guid> unresolved)
+        {
+            var query = new EntityQueryExpression
+            {
+                Criteria = new MetadataFilterExpression(LogicalOperator.And),
+                Properties = new MetadataPropertiesExpression("LogicalName", "Attributes"),
+                AttributeQuery = new AttributeQueryExpression
+                {
+                    Criteria = new MetadataFilterExpression(LogicalOperator.And),
+                    Properties = new MetadataPropertiesExpression("LogicalName", "MetadataId")
+                }
+            };
+            if (tables != null) query.Criteria.Conditions.Add(new MetadataConditionExpression("LogicalName", MetadataConditionOperator.In, tables));
+            query.AttributeQuery.Criteria.Conditions.Add(new MetadataConditionExpression("MetadataId", MetadataConditionOperator.In, unresolved.ToArray()));
+
+            var response = (RetrieveMetadataChangesResponse)service.Execute(new RetrieveMetadataChangesRequest { Query = query });
+            foreach (var em in response.EntityMetadata.Where(e => e.Attributes != null && e.Attributes.Length > 0))
+            {
+                if (!scope.Entities.ContainsKey(em.LogicalName)) scope.Entities[em.LogicalName] = false;
+                foreach (var am in em.Attributes)
+                {
+                    scope.Attributes.Add(em.LogicalName + "." + am.LogicalName);
+                    if (am.MetadataId.HasValue) unresolved.Remove(am.MetadataId.Value);
+                }
+            }
         }
 
         /// <summary>

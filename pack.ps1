@@ -2,22 +2,35 @@
   Builds the NuGet packages for the XrmToolBox Tool Library into .\artifacts
   and checks them against the "Nuget package checklist" of the Tool Library validation.
 
-    powershell -ExecutionPolicy Bypass -File pack.ps1             # build + check
-    powershell -ExecutionPolicy Bypass -File pack.ps1 -CheckUrls  # also checks that icon/project URLs are reachable
+    powershell -ExecutionPolicy Bypass -File pack.ps1                       # all tools
+    powershell -ExecutionPolicy Bypass -File pack.ps1 -Tool AuditManager    # one tool (folder name under src; several: A,B)
+    powershell -ExecutionPolicy Bypass -File pack.ps1 -CheckUrls            # also checks that icon/project URLs are reachable
 
-  Then upload the .nupkg files to nuget.org and register the package ids on xrmtoolbox.com.
+  Every tool has its own <Version> in src\<Tool>\<Tool>.csproj and is released on its own (README → Release).
 #>
 param(
+    [string[]]$Tool,
     [string]$Output = (Join-Path $PSScriptRoot 'artifacts'),
     [switch]$CheckUrls
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+. (Join-Path $PSScriptRoot 'tools\ToolProjects.ps1')
+
+$projects = @(Get-ToolProject -Root $PSScriptRoot -Name $Tool)
+if ($projects.Count -eq 0) { throw 'No tools found under src\ (folder with <Tool>.csproj and <Tool>.nuspec).' }
 
 Remove-Item $Output -Recurse -Force -ErrorAction SilentlyContinue
-dotnet pack (Join-Path $PSScriptRoot 'D365Tools.sln') -c Release -o $Output -nologo -v q
-if ($LASTEXITCODE -ne 0) { throw 'dotnet pack failed.' }
+foreach ($project in $projects) {
+    Write-Host "Packing $($project.Name) $($project.Version)"
+    dotnet pack $project.Project -c Release -o $Output -nologo -v q
+    if ($LASTEXITCODE -ne 0) { throw "dotnet pack failed for $($project.Name)." }
+}
+
+# README headings as GitHub anchors ("## Itsum Audit Manager" → itsum-audit-manager) – each tool's project url points to its section
+$anchors = @(Select-String -Path (Join-Path $PSScriptRoot 'README.md') -Pattern '^#{1,6}\s+(.+?)\s*$' -Encoding UTF8 |
+    ForEach-Object { $_.Matches[0].Groups[1].Value.ToLowerInvariant() -replace '[^\p{L}\p{Nd}\s_-]', '' -replace '\s', '-' })
 
 $failed = 0
 function Check([string]$package, [bool]$ok, [string]$text, [switch]$Warn) {
@@ -68,6 +81,13 @@ foreach ($pkg in Get-ChildItem $Output -Filter *.nupkg) {
         Check $pkg.Name ($m.readme -and $names -contains $m.readme) "Embedded readme: $($m.readme)"
         Check $pkg.Name (-not [string]::IsNullOrWhiteSpace($m.repository.url)) "Repository: $($m.repository.url)"
 
+        # Itsum conventions – so every tool is recognisable in the Tool Library
+        Check $pkg.Name ($m.id -like 'Itsum.*') "Id: $($m.id) (Itsum.<Tool>)"
+        Check $pkg.Name ($m.title -like 'Itsum *') "Title: $($m.title) (Itsum <Tool>)"
+        Check $pkg.Name ($m.tags -match '\bItsum\b') "Tags contain 'Itsum'"
+        $anchor = ([uri]$m.projectUrl).Fragment.TrimStart('#')
+        Check $pkg.Name ($anchor -and $anchors -contains $anchor) "README has a section for the project url (#$anchor) – add a heading '## $($m.title)'"
+
         if ($CheckUrls) {
             foreach ($url in @($m.iconUrl, $m.projectUrl)) {
                 try {
@@ -87,7 +107,7 @@ foreach ($pkg in Get-ChildItem $Output -Filter *.nupkg) {
 
 Write-Host ''
 if ($failed -gt 0) {
-    Write-Host "$failed check(s) failed. Edit Directory.Build.props (RepositoryUrl, Authors, Version) and run again." -ForegroundColor Red
+    Write-Host "$failed check(s) failed. RepositoryUrl/Authors: Directory.Build.props – Version: src\<Tool>\<Tool>.csproj – the rest: src\<Tool>\<Tool>.nuspec." -ForegroundColor Red
     exit 1
 }
 Write-Host "All package checks passed. Packages: $Output" -ForegroundColor Green

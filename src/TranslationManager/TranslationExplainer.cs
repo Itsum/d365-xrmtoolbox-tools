@@ -1,9 +1,9 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
-using D365Tools.Shared;
+using Itsum.Shared;
 
-namespace D365Tools.TranslationManager
+namespace Itsum.TranslationManager
 {
     /// <summary>Explains in plain words WHAT you are changing, WHERE it is stored and WHERE it shows up.</summary>
     internal static class TranslationExplainer

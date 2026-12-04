@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     /// <summary>Base language + installed (provisioned) languages of one environment.</summary>
     internal sealed class EnvLanguages
@@ -29,8 +29,9 @@ namespace D365Tools.Shared
                 var neutral = culture.IsNeutralCulture || culture.Parent == CultureInfo.InvariantCulture ? culture : culture.Parent;
                 return neutral.EnglishName;
             }
-            catch (CultureNotFoundException)
+            catch (ArgumentException)
             {
+                // unknown (CultureNotFoundException) or invalid (e.g. 0 when the base language could not be read)
                 return "LCID " + lcid;
             }
         }

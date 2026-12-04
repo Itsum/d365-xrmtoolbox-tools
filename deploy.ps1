@@ -1,5 +1,5 @@
 ﻿<#
-  Builds both tools (Release) and copies them into an XrmToolBox Plugins folder – for testing before publishing.
+  Builds all tools (Release) and copies them into an XrmToolBox Plugins folder – for testing before publishing.
   Close XrmToolBox first (otherwise the DLLs are locked).
 
   Your normal XrmToolBox:
@@ -22,19 +22,26 @@ if (Get-Process XrmToolBox -ErrorAction SilentlyContinue) {
     return
 }
 
-dotnet build (Join-Path $root 'D365Tools.sln') -c Release -nologo -v q
+dotnet build (Join-Path $root 'ItsumTools.sln') -c Release -nologo -v q
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 
 if ($Sandbox) { $PluginsPath = Join-Path $Sandbox 'Plugins' }
 New-Item -ItemType Directory -Force $PluginsPath | Out-Null
 
-$dlls = @(
-    'src\D365AuditManager\bin\Release\net48\D365Tools.AuditManager.dll',
-    'src\D365TranslationManager\bin\Release\net48\D365Tools.TranslationManager.dll'
-)
-foreach ($dll in $dlls) {
-    Copy-Item (Join-Path $root $dll) $PluginsPath -Force
-    Write-Host "Copied: $(Split-Path $dll -Leaf) -> $PluginsPath"
+# every tool under src\ (folder with <Tool>.csproj + <Tool>.nuspec) – new tools are picked up automatically
+. (Join-Path $root 'tools\ToolProjects.ps1')
+foreach ($tool in Get-ToolProject -Root $root) {
+    Copy-Item $tool.Dll $PluginsPath -Force
+    Write-Host "Copied: $(Split-Path $tool.Dll -Leaf) $($tool.Version) -> $PluginsPath"
+}
+
+# the tools were called D365Tools.* before – the old DLLs would show both tools twice in XrmToolBox
+foreach ($old in 'D365Tools.AuditManager.dll', 'D365Tools.TranslationManager.dll') {
+    $path = Join-Path $PluginsPath $old
+    if (Test-Path $path) {
+        Remove-Item $path -Force
+        Write-Host "Removed the old $old (renamed to Itsum.*)" -ForegroundColor Yellow
+    }
 }
 
 if ($Sandbox -and $XrmToolBoxExe) {
@@ -42,5 +49,5 @@ if ($Sandbox -and $XrmToolBoxExe) {
     Start-Process $XrmToolBoxExe -ArgumentList "/overridepath:`"$Sandbox`""
 }
 else {
-    Write-Host 'Done. Start XrmToolBox – the tools are called “D365 Audit Manager” and “D365 Translation Manager”.' -ForegroundColor Green
+    Write-Host 'Done. Start XrmToolBox – the tools are listed as “Itsum …”.' -ForegroundColor Green
 }

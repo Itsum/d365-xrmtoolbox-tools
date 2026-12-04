@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
@@ -6,15 +6,15 @@ using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using D365Tools.Shared;
+using Itsum.Shared;
 using McTools.Xrm.Connection;
 using Microsoft.Xrm.Sdk;
 using XrmToolBox.Extensibility;
 using XrmToolBox.Extensibility.Interfaces;
 using Label = System.Windows.Forms.Label;
-using SolutionInfo = D365Tools.Shared.SolutionInfo;
+using SolutionInfo = Itsum.Shared.SolutionInfo;
 
-namespace D365Tools.TranslationManager
+namespace Itsum.TranslationManager
 {
     /// <summary>
     /// Shows the labels of an environment (tables, columns, choices, forms) in any installed language,
@@ -28,11 +28,25 @@ namespace D365Tools.TranslationManager
 
         private readonly Dictionary<string, EntityTranslations> _details = new Dictionary<string, EntityTranslations>(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _loading = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Tables whose labels could not be read – not retried automatically.</summary>
+        private readonly HashSet<string> _loadFailed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<ItemArea, DataGridView> _grids = new Dictionary<ItemArea, DataGridView>();
         private readonly Timer _searchTimer = new Timer { Interval = 250 };
+        private bool _searchEntities, _searchDetails;
+        /// <summary>Save progress: pending count + colours at most every 200 ms (not once per request – that froze XrmToolBox).</summary>
+        private readonly Timer _visualTimer = new Timer { Interval = 200 };
+        private bool _visualsMain;
+        /// <summary>Labels of a table are read only when it stays selected briefly – not for every table the arrow keys pass.</summary>
+        private readonly Timer _detailTimer = new Timer { Interval = 250 };
         private readonly ToolSettings _settings;
 
+        /// <summary>Every table read so far (this connection) – the list shows the chosen part of it.</summary>
         private List<EntityListItem> _entityList = new List<EntityListItem>();
+        /// <summary>The whole table list was read (switching to “all” or a solution needs no request).</summary>
+        private bool _allTablesLoaded;
+        /// <summary>Specific tables chosen (toolbar filter); null = all, or the solution's.</summary>
+        private HashSet<string> _shownNames;
+        private ActivityBar _activity;
         private EntityListItem _selected;
         private DataverseEnvironment _env;
         private EnvLanguages _envLanguages;
@@ -41,18 +55,23 @@ namespace D365Tools.TranslationManager
 
         /// <summary>Expanded columns in the Columns tab ("entity.attribute") and the child rows currently shown under them.</summary>
         private readonly HashSet<string> _expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<DataGridViewRow> _childRows = new HashSet<DataGridViewRow>();
+        /// <summary>Rows of each tab – the grids run in VirtualMode and only ask for the cells on screen.</summary>
+        private readonly Dictionary<ItemArea, List<DetailRow>> _rows = new Dictionary<ItemArea, List<DetailRow>>();
+
+        /// <summary>Sorting per tab (VirtualMode grids cannot sort themselves).</summary>
+        private readonly Dictionary<ItemArea, (string column, bool ascending)> _sort = new Dictionary<ItemArea, (string column, bool ascending)>();
         private ToolStripDropDownButton _ddExpand;
         private int _operations;
 
         private ToolStrip _toolbar, _viewbar;
         private ToolStripTextBox _txtFilter;
-        private ToolStripButton _btnLoad, _btnReloadEntity, _btnSave, _btnDiscard, _btnOnlyMissing, _btnShowDescriptions, _btnPublish;
+        private ToolStripButton _btnLoad, _btnReloadEntity, _btnSave, _btnDiscard, _btnOnlyMissing, _btnOnlyIncomplete, _btnShowDescriptions, _btnPublish;
         private ToolStripDropDownButton _ddLanguages, _ddTheme, _ddSolution, _ddTransfer, _ddCopy;
         private ToolStripButton _btnChangeLog;
 
         private List<SolutionInfo> _solutions;
         private SolutionScope _scope;
+        private readonly Dictionary<Guid, SolutionScope> _scopeCache = new Dictionary<Guid, SolutionScope>();
         private bool _addToSolution = true;
         private readonly ChangeLog _changeLog = new ChangeLog();
         private Label _lblEnvInfo;
@@ -64,7 +83,6 @@ namespace D365Tools.TranslationManager
         private SplitContainer _outerSplit, _innerSplit, _rightSplit;
         private StatusStrip _statusStrip;
         private ToolStripStatusLabel _lblStatus, _lblPending;
-        private ToolStripProgressBar _progress;
         private LogPanel _log;
 
         public TranslationManagerControl()
@@ -75,8 +93,22 @@ namespace D365Tools.TranslationManager
             _searchTimer.Tick += (s, e) =>
             {
                 _searchTimer.Stop();
-                FillEntityGrid();
-                FillDetailGrids();
+                // only the side whose search box changed
+                if (_searchEntities) FillEntityGrid();
+                if (_searchDetails) FillDetailGrids();
+                _searchEntities = _searchDetails = false;
+            };
+            _visualTimer.Tick += (s, e) =>
+            {
+                _visualTimer.Stop();
+                UpdatePendingCount();
+                if (_visualsMain) RefreshDetailVisuals();
+                _visualsMain = false;
+            };
+            _detailTimer.Tick += (s, e) =>
+            {
+                _detailTimer.Stop();
+                if (!IsDisposed) ShowDetails();
             };
             UiTheme.Changed += OnThemeChanged;
             ApplyTheme();
@@ -92,6 +124,8 @@ namespace D365Tools.TranslationManager
             {
                 UiTheme.Changed -= OnThemeChanged;
                 _searchTimer.Dispose();
+                _visualTimer.Dispose();
+                _detailTimer.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -111,12 +145,13 @@ namespace D365Tools.TranslationManager
 
             // --- Toolbar ---
             _toolbar = new ToolStrip();
-            _btnLoad = UiTheme.Button("Load tables", "Reload the table list (F5)", (s, e) => ExecuteMethod(LoadEntities));
+            _btnLoad = UiTheme.Button("Load tables", "Load the tables entered (empty = all, or the tables of the chosen solution) (F5)", (s, e) => ExecuteMethod(LoadEntities));
             _txtFilter = new ToolStripTextBox
             {
                 AutoSize = false,
                 Width = 220,
-                ToolTipText = "Optional: logical names, comma separated (e.g. account, contact, salesorder).\nEmpty = all tables with a display name. Enter = Load."
+                Text = "account, contact, salesorder",
+                ToolTipText = "Logical names, comma separated (e.g. account, contact, salesorder).\nLeave empty for all tables with a display name (or the tables of the chosen solution). Enter = Load."
             };
             _txtFilter.KeyDown += (s, e) =>
             {
@@ -126,6 +161,7 @@ namespace D365Tools.TranslationManager
             };
             _btnReloadEntity = UiTheme.Button("Reload table", "Read the labels of the selected table again from Dataverse (discards its unsaved changes)", (s, e) => ReloadCurrentEntity());
             _btnOnlyMissing = UiTheme.Toggle("Only missing", "Only show texts that are empty in one of the selected languages", false, (s, e) => FillDetailGrids());
+            _btnOnlyIncomplete = UiTheme.Toggle("Tables with ! only", "Table list: only tables whose display name is missing in a selected language (marked “!”)", false, (s, e) => FillEntityGrid());
             _btnShowDescriptions = UiTheme.Toggle("Descriptions", "Also show column descriptions (tooltips) in the Columns tab", false, (s, e) => FillDetailGrids());
             _ddExpand = new ToolStripDropDownButton("Column details")
             {
@@ -181,15 +217,23 @@ namespace D365Tools.TranslationManager
             _viewbar = new ToolStrip();
             _viewbar.Items.AddRange(new ToolStripItem[]
             {
+                _btnOnlyIncomplete,
                 _btnOnlyMissing,
                 _btnShowDescriptions,
                 new ToolStripSeparator(),
                 _ddExpand,
                 _ddLanguages,
-                _ddTheme
+                _ddTheme,
+                ColorLegend.Create(
+                    ("Changed – not saved", () => UiTheme.PendingBack, null, "Yellow: you changed this text – it is written with “Save”."),
+                    ("Saving …", () => UiTheme.SavingBack, null, "Blue: being written right now (in the background)."),
+                    ("Error", () => UiTheme.ErrorBack, null, "Red: saving failed – see the log."),
+                    ("Translation missing", () => UiTheme.MissingTranslationBack, null, "Pink: empty in this language while another language has a text."),
+                    ("Locked", () => UiTheme.SurfaceAlt, () => UiTheme.TextDisabled, "Grey: cannot be changed (e.g. managed or not renameable)."))
             });
             UiTheme.StyleToolStrip(_viewbar);
             _viewbar.Padding = new Padding(8, 0, 8, 2);
+            // toolbar buttons do not take the focus – commit a text that is still being typed first
             RebuildSolutionMenu();
             RebuildCopyMenu();
 
@@ -197,7 +241,7 @@ namespace D365Tools.TranslationManager
             _lblEnvInfo = UiTheme.Role(new Label
             {
                 Dock = DockStyle.Top,
-                Height = 30,
+                Height = 32,
                 Padding = new Padding(10, 0, 10, 0),
                 TextAlign = ContentAlignment.MiddleLeft,
                 Text = "Not connected – pick an environment (DEV, TEST or PROD) in XrmToolBox.",
@@ -213,8 +257,8 @@ namespace D365Tools.TranslationManager
             _gridEntities.Columns.Add(UiTheme.TextColumn("logical", "Logical name", 150));
             _gridEntities.CellFormatting += GridEntities_CellFormatting;
             _gridEntities.SelectionChanged += GridEntities_SelectionChanged;
-            var entityPanel = UiHelpers.GridPanel(_gridEntities, "Tables", "Search …", out _lblEntitiesTitle, out _txtEntitySearch);
-            _txtEntitySearch.TextChanged += (s, e) => { _searchTimer.Stop(); _searchTimer.Start(); };
+            var entityPanel = UiHelpers.GridPanel(_gridEntities, "Tables", "Search …  Ctrl+F", out _lblEntitiesTitle, out _txtEntitySearch);
+            _txtEntitySearch.TextChanged += (s, e) => { _searchEntities = true; _searchTimer.Stop(); _searchTimer.Start(); };
 
             // --- Right: tabs + explanation ---
             _pivot = new PivotBar();
@@ -230,15 +274,16 @@ namespace D365Tools.TranslationManager
             }
             _pivot.SelectedIndexChanged += (s, e) =>
             {
+                CommitPendingEdit();
                 foreach (var area in Areas) _grids[area].Visible = area == ActiveArea;
                 UpdateExplain();
             };
 
-            var detailHeader = UiHelpers.Header("Select a table on the left", "Search all tabs (name, text) …", out _lblDetailTitle, out _txtDetailSearch);
-            _txtDetailSearch.TextChanged += (s, e) => { _searchTimer.Stop(); _searchTimer.Start(); };
+            var detailHeader = UiHelpers.Header("Select a table on the left", "Search all tabs (name, text) …  Ctrl+F", out _lblDetailTitle, out _txtDetailSearch);
+            _txtDetailSearch.TextChanged += (s, e) => { _searchDetails = true; _searchTimer.Stop(); _searchTimer.Start(); };
 
             var explainPanel = UiTheme.Role(new Panel { Dock = DockStyle.Fill, Padding = new Padding(12, 8, 12, 6) }, UiRole.Explain);
-            _lblExplainTitle = UiTheme.Role(new Label { Dock = DockStyle.Top, Height = 24, Font = UiTheme.Title, AutoEllipsis = true }, UiRole.Explain);
+            _lblExplainTitle = UiTheme.Role(new Label { Dock = DockStyle.Top, Height = 28, Font = UiTheme.Title, AutoEllipsis = true }, UiRole.Explain);
             _txtExplain = UiTheme.Role(new RichTextBox
             {
                 Dock = DockStyle.Fill,
@@ -272,12 +317,16 @@ namespace D365Tools.TranslationManager
 
             // --- Status bar ---
             _statusStrip = new StatusStrip { SizingGrip = false, Font = UiTheme.Regular };
-            _lblStatus = new ToolStripStatusLabel("Ready.") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+            _lblStatus = new ToolStripStatusLabel("Connect to an environment to start.") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
             _lblPending = new ToolStripStatusLabel { Font = UiTheme.Bold };
-            _progress = new ToolStripProgressBar { Width = 220, Visible = false };
-            _statusStrip.Items.AddRange(new ToolStripItem[] { _lblStatus, _lblPending, _progress });
+            // progress is shown in the activity strip / loading overlay – no second progress bar down here
+            _statusStrip.Items.AddRange(new ToolStripItem[] { _lblStatus, _lblPending });
+
+            // what runs in the background (saving) – under the environment line
+            _activity = new ActivityBar();
 
             Controls.Add(_outerSplit);
+            Controls.Add(_activity);
             Controls.Add(_lblEnvInfo);
             Controls.Add(_viewbar);
             Controls.Add(_toolbar);
@@ -290,15 +339,24 @@ namespace D365Tools.TranslationManager
             ResumeLayout();
         }
 
+        /// <summary>Tables + details (everything except the log) – covered while loading.</summary>
+        private Control ContentArea => _outerSplit.Panel1;
+
+        /// <summary>Right side (tabs + explanation) – covered while a table's labels are read.</summary>
+        private Control DetailArea => _innerSplit.Panel2;
+
         private DataGridView CreateDetailGrid(ItemArea area)
         {
             var grid = new DataGridView
             {
                 SelectionMode = DataGridViewSelectionMode.CellSelect,
                 MultiSelect = false,
-                EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2
+                EditMode = DataGridViewEditMode.EditOnKeystrokeOrF2,
+                // cells are read from _rows on demand – no row objects (big tables have >10,000 form labels)
+                VirtualMode = true
             };
             UiTheme.StyleGrid(grid);
+            _rows[area] = new List<DetailRow>();
 
             string[] headers;
             int[] widths;
@@ -332,32 +390,57 @@ namespace D365Tools.TranslationManager
             grid.Columns.Add(UiTheme.TextColumn("info2", headers[1], widths[1]));
             grid.Columns.Add(UiTheme.TextColumn("info3", headers[2], widths[2]));
 
+            foreach (DataGridViewColumn col in grid.Columns) col.SortMode = SortModeFor(area);
             if (area == ItemArea.Fields)
             {
-                // child rows must stay directly under their column → no sorting here
-                foreach (DataGridViewColumn col in grid.Columns) col.SortMode = DataGridViewColumnSortMode.NotSortable;
                 grid.CellMouseClick += (s, e) =>
                 {
                     if (e.Button == MouseButtons.Left && e.RowIndex >= 0 && e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex].Name == ExpandColumn)
-                        ToggleExpand(grid.Rows[e.RowIndex]);
+                        ToggleExpand(e.RowIndex);
                 };
                 grid.KeyDown += (s, e) =>
                 {
-                    var row = grid.CurrentRow;
-                    if (row == null || grid.IsCurrentCellInEditMode) return;
+                    var rowIndex = grid.CurrentCell?.RowIndex ?? -1;
+                    if (rowIndex < 0 || grid.IsCurrentCellInEditMode) return;
                     var onExpander = grid.CurrentCell?.OwningColumn?.Name == ExpandColumn && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter);
                     if (onExpander || e.KeyCode == Keys.Add || e.KeyCode == Keys.Subtract)
                     {
                         e.Handled = true;
-                        ToggleExpand(row, e.KeyCode == Keys.Add ? true : e.KeyCode == Keys.Subtract ? false : (bool?)null);
+                        ToggleExpand(rowIndex, e.KeyCode == Keys.Add ? true : e.KeyCode == Keys.Subtract ? false : (bool?)null);
                     }
                 };
             }
+            else
+            {
+                grid.ColumnHeaderMouseClick += (s, e) => SortBy(area, grid.Columns[e.ColumnIndex]);
+            }
+
+            grid.CellValueNeeded += (s, e) =>
+            {
+                var row = RowAt(area, e.RowIndex);
+                if (row != null) e.Value = CellValue(row, grid.Columns[e.ColumnIndex]);
+            };
+            grid.CellToolTipTextNeeded += (s, e) =>
+            {
+                var row = RowAt(area, e.RowIndex);
+                if (row == null || e.ColumnIndex < 0) return;
+                var column = grid.Columns[e.ColumnIndex];
+                if (column.Tag is int lcid) e.ToolTipText = CellTooltip(row.Item, lcid);
+                else if (column.Name == ExpandColumn && row.Occurrences > 0)
+                    e.ToolTipText = row.Expanded ? "Click to collapse (or press −)." : $"{row.Occurrences} more place(s) – click to show and translate them here (or press +).";
+            };
+            grid.CellValuePushed += (s, e) => DetailGrid_CellValuePushed(area, e);
+
+            // A typed text counts as soon as you click anywhere else – not only when another cell is selected
+            grid.Leave += (s, e) => CommitPendingEdit();
+            grid.MouseDown += (s, e) =>
+            {
+                if (grid.HitTest(e.X, e.Y).Type == DataGridViewHitTestType.None) CommitPendingEdit();
+            };
 
             grid.CellFormatting += DetailGrid_CellFormatting;
             grid.CellBeginEdit += DetailGrid_CellBeginEdit;
-            grid.CellValueChanged += DetailGrid_CellValueChanged;
-            grid.CurrentCellChanged += (s, e) => { if (grid.Visible) UpdateExplain(); };
+            grid.CurrentCellChanged += (s, e) => { if (grid.Visible && !_filling) UpdateExplain(); };
             grid.CellDoubleClick += (s, e) =>
             {
                 if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && grid.Columns[e.ColumnIndex].Tag is int) grid.BeginEdit(true);
@@ -371,7 +454,7 @@ namespace D365Tools.TranslationManager
             foreach (var grid in _grids.Values.Concat(new[] { _gridEntities }))
             {
                 if (grid.IsCurrentCellInEditMode) grid.EndEdit();
-                grid.Rows.Clear();
+                if (grid.VirtualMode) grid.RowCount = 0; else grid.Rows.Clear();
                 foreach (var col in grid.Columns.Cast<DataGridViewColumn>().Where(c => c.Name.StartsWith(LangColumnPrefix)).ToList())
                     grid.Columns.Remove(col);
 
@@ -381,6 +464,8 @@ namespace D365Tools.TranslationManager
                     var isBase = lcid == _envLanguages?.Base;
                     var col = UiTheme.TextColumn(LangColumnPrefix + lcid, Languages.Name(lcid) + (isBase && !isList ? " (base)" : ""), isList ? 110 : 170, readOnly: isList, fill: true);
                     col.Tag = lcid;
+                    var area = _grids.FirstOrDefault(p => p.Value == grid);
+                    if (!isList) col.SortMode = SortModeFor(area.Key);
                     col.ToolTipText = Languages.Label(lcid) + (isBase ? " – base language" : "") + (isList ? "" : "\nDouble-click or F2 to edit.");
                     grid.Columns.Add(col);
                 }
@@ -442,10 +527,11 @@ namespace D365Tools.TranslationManager
         protected override void OnLoad(EventArgs e)
         {
             base.OnLoad(e);
+            CommitOnClick(this);
             UiHelpers.ConfigureSplit(_outerSplit, 250, 50, _outerSplit.Height - 130);
             UiHelpers.ConfigureSplit(_innerSplit, 220, 300, Math.Max(300, (int)(_innerSplit.Width * 0.30)));
             UiHelpers.ConfigureSplit(_rightSplit, 150, 80, _rightSplit.Height - 170);
-            _log.Info("How to: connect → pick a table on the left → type in a language column (double-click/F2) → Save. The box below always explains WHAT and WHERE you are changing.");
+            _log.Info("How to: connect → enter tables (empty = all) or pick a Solution → Load tables → pick a table on the left → type in a language column (double-click/F2) → Save. The box below always explains WHAT and WHERE you are changing.");
             if (Service != null && _env == null) OnConnected(ConnectionDetail);
         }
 
@@ -453,7 +539,20 @@ namespace D365Tools.TranslationManager
         {
             if (keyData == (Keys.Control | Keys.S)) { SaveChanges(); return true; }
             if (keyData == Keys.F5) { ExecuteMethod(LoadEntities); return true; }
+            if (keyData == (Keys.Control | Keys.F)) { FocusSearch(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        /// <summary>Ctrl+F: the search box of the area you are in (texts on the right, otherwise tables); again = the other one.</summary>
+        internal void FocusSearch()
+        {
+            CommitPendingEdit();
+            var box = _txtEntitySearch.Focused ? _txtDetailSearch
+                : _txtDetailSearch.Focused ? _txtEntitySearch
+                : _rightSplit.ContainsFocus ? _txtDetailSearch
+                : _txtEntitySearch;
+            box.Focus();
+            box.SelectAll();
         }
 
         #endregion
@@ -484,12 +583,16 @@ namespace D365Tools.TranslationManager
             _env = detail != null && Service != null ? new DataverseEnvironment(detail, Service, true) : null;
             _details.Clear();
             _loading.Clear();
+            _loadFailed.Clear();
             _entityList = new List<EntityListItem>();
+            _allTablesLoaded = false;
+            _shownNames = null;
             _selected = null;
             _envLanguages = null;
             _languages = new List<int>();
             _solutions = null;
             _scope = null;
+            _scopeCache.Clear();
             RebuildSolutionMenu();
             RebuildCopyMenu();
             RebuildLanguageColumns();
@@ -501,6 +604,9 @@ namespace D365Tools.TranslationManager
             if (_env == null) return;
 
             _log.Info($"Connected to {_env.Name} ({_env.Url}).");
+            // suggest the tables used last time in this environment
+            var remembered = _settings.ChoiceFor(_env.Url)?.Tables;
+            if (remembered != null) _txtFilter.Text = remembered;
             var svc = Service;
             EnvLanguages languages;
             try
@@ -522,7 +628,8 @@ namespace D365Tools.TranslationManager
             ApplyTheme();
             FillEntityGrid();
             FillDetailGrids();
-            ExecuteMethod(LoadEntities);
+            // nothing is loaded automatically (like the Audit Manager) – the user picks the tables in the toolbar
+            SetStatus(ConnectedHint());
 
             try
             {
@@ -532,10 +639,12 @@ namespace D365Tools.TranslationManager
             }
             catch (Exception ex)
             {
+                if (svc != Service) return;
                 _log.Warn("Could not read the solutions: " + MetadataHelper.ErrorText(ex));
                 _solutions = new List<SolutionInfo>();
             }
             RebuildSolutionMenu();
+            if (!_busy && _entityList.Count == 0) SetStatus(ConnectedHint());
         }
 
         private void UpdateEnvInfo()
@@ -559,8 +668,14 @@ namespace D365Tools.TranslationManager
 
         #region Loading
 
-        /// <summary>Loads the table list (public: XrmToolBox re-invokes it by name after connecting).</summary>
-        public async void LoadEntities()
+        /// <summary>Reads the table list again – Load / F5 (public: XrmToolBox re-invokes it by name after connecting).</summary>
+        public async void LoadEntities() => await LoadTablesAsync(true);
+
+        /// <summary>
+        /// Shows the chosen tables (toolbar filter, solution or all). Tables read before come from memory –
+        /// only missing ones are requested, unless <paramref name="refresh"/> (Load / F5 read them again).
+        /// </summary>
+        private async Task LoadTablesAsync(bool refresh)
         {
             if (_saving)
             {
@@ -568,62 +683,99 @@ namespace D365Tools.TranslationManager
                 return;
             }
             if (_busy || Service == null) return;
+            if (_scope == null) Remember((s, url) => s.RememberTables(url, _txtFilter.Text.Trim()));
             var names = MetadataHelper.ParseNames(_txtFilter.Text);
             if (names.Count == 0 && _scope != null) names = _scope.EntityNames.ToList();
+            _shownNames = _scope == null && names.Count > 0 ? new HashSet<string>(names, StringComparer.OrdinalIgnoreCase) : null;
+
+            var all = names.Count == 0 && _scope == null; // a solution without tables reads nothing
+            var known = new HashSet<string>(_entityList.Select(e => e.LogicalName), StringComparer.OrdinalIgnoreCase);
+            var missing = all ? new List<string>() : refresh ? names : names.Where(n => !known.Contains(n)).ToList();
+            var read = all ? refresh || !_allTablesLoaded : missing.Count > 0;
             var svc = Service;
-            _busy = true;
-            UpdateCommandState();
-            try
+            var watch = Stopwatch.StartNew();
+
+            if (read)
             {
-                using (BeginOperation(names.Count == 0 ? "Loading table list …" : $"Loading {names.Count} table(s) …"))
-                {
-                    _entityList = await Task.Run(() => TranslationService.LoadEntityList(svc, names));
-                }
-                var notFound = names.Where(n => _entityList.All(e => e.LogicalName != n)).ToList();
-                if (notFound.Count > 0) _log.Warn("Not found: " + string.Join(", ", notFound));
-                _log.Info($"{_entityList.Count} table(s) loaded.");
-                FillEntityGrid();
-                SetStatus($"{_entityList.Count} table(s) – pick one on the left.");
-            }
-            catch (Exception ex)
-            {
-                _log.Error("Loading tables failed: " + MetadataHelper.ErrorText(ex));
-                MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Loading failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-            finally
-            {
-                _busy = false;
+                _busy = true;
                 UpdateCommandState();
+                try
+                {
+                    List<EntityListItem> loaded;
+                    using (BeginOperation(all ? "Loading the table list …" : $"Loading {missing.Count} table(s) …", ContentArea,
+                               all ? "All tables with a display name – this takes a few seconds."
+                                   : string.Join(", ", missing.Take(6)) + (missing.Count > 6 ? $" and {missing.Count - 6} more" : "")))
+                    {
+                        loaded = await Task.Run(() => TranslationService.LoadEntityList(svc, missing));
+                    }
+                    if (svc != Service) return;
+                    var byName = (all && refresh ? new List<EntityListItem>() : _entityList)
+                        .ToDictionary(e => e.LogicalName, StringComparer.OrdinalIgnoreCase);
+                    foreach (var item in loaded) byName[item.LogicalName] = item;
+                    _entityList = byName.Values.OrderBy(e => e.LogicalName).ToList();
+                    if (all) _allTablesLoaded = true;
+                    _log.Info($"{loaded.Count} table(s) read in {watch.Elapsed.TotalSeconds:0.0} s.");
+                }
+                catch (Exception ex)
+                {
+                    _log.Error("Loading tables failed: " + MetadataHelper.ErrorText(ex));
+                    MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Loading failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                finally
+                {
+                    _busy = false;
+                    UpdateCommandState();
+                }
             }
+
+            known = new HashSet<string>(_entityList.Select(e => e.LogicalName), StringComparer.OrdinalIgnoreCase);
+            var notFound = names.Where(n => !known.Contains(n)).ToList();
+            if (notFound.Count > 0) _log.Warn("Not found: " + string.Join(", ", notFound));
+            FillEntityGrid();
+            var shown = ShownTables().Count();
+            if (!read) _log.Info($"{shown} table(s) shown from memory – nothing to read (F5 reads them again).");
+            SetStatus(shown > 0 ? $"{shown} table(s) – pick one on the left."
+                : _scope != null && names.Count == 0 ? $"The solution “{_scope.Solution.FriendlyName}” contains no tables."
+                : notFound.Count > 0 ? "Not found: " + string.Join(", ", notFound) : "No tables found.");
         }
+
+        /// <summary>The chosen tables: of the solution, the specific names, or all read so far.</summary>
+        private IEnumerable<EntityListItem> ShownTables() =>
+            _entityList.Where(e => (_scope == null || _scope.ContainsEntity(e.LogicalName)) && (_shownNames == null || _shownNames.Contains(e.LogicalName)));
 
         private async Task LoadDetailsAsync(string entity)
         {
-            if (_loading.Contains(entity) || Service == null) return;
+            if (_loading.Contains(entity) || Service == null || IsDisposed) return;
             _loading.Add(entity);
             UpdateDetailTitle();
             var svc = Service;
             var preferred = _languages.Count > 0 ? _languages[0] : _envLanguages?.Base ?? 1033;
             try
             {
-                using (BeginOperation($"Loading labels of {entity} …"))
+                using (BeginOperation($"Loading the labels of {entity} …", DetailArea,
+                           "Columns, choices, forms and views in all languages. You can pick another table on the left meanwhile."))
                 {
                     var sw = Stopwatch.StartNew();
                     var details = await Task.Run(() => TranslationService.LoadEntity(svc, entity, preferred));
-                    if (svc != Service) return;
+                    if (svc != Service || IsDisposed) return;
                     _details[entity] = details;
+                    _loadFailed.Remove(entity);
                     _log.Info($"{entity}: {details.FieldItems.Count(i => i.Kind == ItemKind.AttributeDisplayName)} columns, {details.OptionItems.Count} choice values, " +
                               $"{details.FormItems.Select(f => f.FormId).Distinct().Count()} forms with {details.FormItems.Count} labels ({sw.Elapsed.TotalSeconds:0.0} s).");
                 }
             }
             catch (Exception ex)
             {
-                _log.Error($"{entity}: loading failed – {MetadataHelper.ErrorText(ex)}");
+                // no automatic retry (that would hammer Dataverse) – clicking the table again or “Reload table” retries
+                _loadFailed.Add(entity);
+                if (!IsDisposed) _log.Error($"{entity}: loading failed – {MetadataHelper.ErrorText(ex)}  (click the table again or “Reload table” to retry)");
             }
             finally
             {
                 _loading.Remove(entity);
             }
+            if (IsDisposed) return;
             if (_selected?.LogicalName == entity) ShowDetails();
             RefreshEntityListRow(entity);
         }
@@ -641,6 +793,7 @@ namespace D365Tools.TranslationManager
                 MessageBox.Show(this, $"Discard unsaved changes in {_selected.LogicalName} and reload?", "Reload",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             _details.Remove(_selected.LogicalName);
+            _loadFailed.Remove(_selected.LogicalName);
             UpdatePendingCount();
             ShowDetails();
         }
@@ -655,10 +808,11 @@ namespace D365Tools.TranslationManager
             try
             {
                 var search = _txtEntitySearch.Text.Trim();
-                var rows = _entityList.Where(e => e.Matches(search) && (_scope == null || _scope.ContainsEntity(e.LogicalName)))
+                var chosen = ShownTables().ToList();
+                var rows = chosen.Where(e => e.Matches(search) && (!_btnOnlyIncomplete.Checked || NameMissing(e)))
                     .Select(CreateEntityRow).ToArray();
                 UiHelpers.Refill(_gridEntities, rows);
-                _lblEntitiesTitle.Text = _entityList.Count == 0 ? "Tables" : $"Tables ({rows.Length} of {_entityList.Count})";
+                _lblEntitiesTitle.Text = chosen.Count == 0 ? "Tables" : $"Tables ({rows.Length} of {chosen.Count})";
             }
             finally
             {
@@ -701,10 +855,17 @@ namespace D365Tools.TranslationManager
             return string.Empty;
         }
 
+        /// <summary>The table's display name is empty in a selected language (“!” in the list).</summary>
+        private bool NameMissing(EntityListItem item) => _languages.Any(l => string.IsNullOrWhiteSpace(item.Label(l)));
+
         private void RefreshEntityListRow(string entity)
         {
             var row = _gridEntities.Rows.Cast<DataGridViewRow>().FirstOrDefault(r => (r.Tag as EntityListItem)?.LogicalName == entity);
-            if (row == null) return;
+            if (row != null) RefreshEntityListRow(row);
+        }
+
+        private void RefreshEntityListRow(DataGridViewRow row)
+        {
             var item = (EntityListItem)row.Tag;
             row.Cells["state"].Value = EntityState(item, out var tooltip);
             row.Cells["state"].ToolTipText = tooltip;
@@ -725,6 +886,17 @@ namespace D365Tools.TranslationManager
             {
                 e.CellStyle.Font = UiTheme.Mono;
             }
+            else if (col.StartsWith(LangColumnPrefix, StringComparison.Ordinal) && string.IsNullOrEmpty(e.Value as string)
+                     && _gridEntities.Rows[e.RowIndex].Tag is EntityListItem item)
+            {
+                // name missing in this language (“!” in the first column): show the one of another language, greyed
+                var fallback = _languages.Select(item.Label).Concat(item.Labels.Values).FirstOrDefault(l => !string.IsNullOrWhiteSpace(l));
+                if (fallback == null) return;
+                e.Value = fallback;
+                e.CellStyle.ForeColor = UiTheme.TextSecondary;
+                e.CellStyle.Font = UiTheme.Italic;
+                e.FormattingApplied = true;
+            }
         }
 
         private void GridEntities_SelectionChanged(object sender, EventArgs e)
@@ -733,8 +905,12 @@ namespace D365Tools.TranslationManager
             var current = _gridEntities.CurrentRow?.Tag as EntityListItem;
             if (current == _selected) return;
             _selected = current;
-            ShowDetails();
+            if (current != null) _loadFailed.Remove(current.LogicalName); // picked again by the user = try again
+            FillDetailGrids();
             UpdateCommandState();
+            // reading the labels waits until the table stays selected (arrow keys pass many tables)
+            _detailTimer.Stop();
+            if (current != null && CurrentDetails == null) _detailTimer.Start();
         }
 
         #endregion
@@ -744,13 +920,43 @@ namespace D365Tools.TranslationManager
         private void ShowDetails()
         {
             FillDetailGrids();
-            if (_selected != null && CurrentDetails == null) _ = LoadDetailsAsync(_selected.LogicalName);
+            if (_selected != null && CurrentDetails == null && !_loadFailed.Contains(_selected.LogicalName)) _ = LoadDetailsAsync(_selected.LogicalName);
+        }
+
+        /// <summary>Takes over a text that is still being typed (marks it as changed).</summary>
+        private void CommitPendingEdit()
+        {
+            foreach (var grid in _grids.Values.Where(g => g.IsCurrentCellInEditMode))
+            {
+                try { grid.EndEdit(); }
+                catch (InvalidOperationException) { /* grid is busy with its own cell change – it commits itself */ }
+            }
+        }
+
+        /// <summary>
+        /// Toolbars, the tab bar and empty panels do not take the focus, so the grid would stay in edit mode.
+        /// Every click outside the detail grids therefore commits a text that is still being typed.
+        /// </summary>
+        private void CommitOnClick(Control control)
+        {
+            // the detail grids commit themselves; their cell editor is added/removed on every edit – hooking it
+            // would end the edit on a click into the text and add another handler each time
+            if (control is DataGridView grid && _grids.ContainsValue(grid)) return;
+            control.MouseDown += (s, e) => CommitPendingEdit();
+            if (control is ToolStrip strip)
+            {
+                // a click on a toolbar button does not raise the strip's MouseDown – only the item's
+                foreach (ToolStripItem item in strip.Items) item.MouseDown += (s, e) => CommitPendingEdit();
+                strip.ItemAdded += (s, e) => e.Item.MouseDown += (s2, e2) => CommitPendingEdit();
+            }
+            foreach (Control child in control.Controls) CommitOnClick(child);
+            control.ControlAdded += (s, e) => CommitOnClick(e.Control);
         }
 
         private void FillDetailGrids()
         {
             // commit a cell that is being typed in BEFORE refilling, otherwise the input would be lost
-            foreach (var grid in _grids.Values.Where(g => g.IsCurrentCellInEditMode)) grid.EndEdit();
+            CommitPendingEdit();
             foreach (var area in Areas) FillGrid(area);
             UpdateDetailTitle();
             UpdateExplain();
@@ -762,31 +968,91 @@ namespace D365Tools.TranslationManager
             var search = _txtDetailSearch.Text.Trim();
             var grid = _grids[area];
             if (grid.IsCurrentCellInEditMode) grid.EndEdit();
+            var all = details?.ItemsFor(area) ?? new List<TranslationItem>();
+            var rows = area == ItemArea.Fields && details != null
+                ? ColumnRows(details, search)
+                : all.Where(i => i.Matches(search) && InScope(i))
+                    .Where(i => !_btnOnlyMissing.Checked || i.IsMissingAny(_languages) || i.Dirty)
+                    .Select(i => new DetailRow { Item = i })
+                    .ToList();
+            if (_sort.TryGetValue(area, out var sort)) rows = SortRows(grid, rows, sort.column, sort.ascending);
+            SetRows(area, rows);
+            UpdatePivotTitle(area);
+        }
+
+        private static DataGridViewColumnSortMode SortModeFor(ItemArea area) =>
+            // child rows must stay directly under their column → the Columns tab is not sortable
+            area == ItemArea.Fields ? DataGridViewColumnSortMode.NotSortable : DataGridViewColumnSortMode.Programmatic;
+
+        private DetailRow RowAt(ItemArea area, int index) =>
+            _rows.TryGetValue(area, out var rows) && index >= 0 && index < rows.Count ? rows[index] : null;
+
+        private DetailRow RowAt(DataGridView grid, int index) => RowAt(AreaOf(grid), index);
+
+        private ItemArea AreaOf(DataGridView grid) => _grids.First(p => p.Value == grid).Key;
+
+        /// <summary>Shows new rows in a tab and keeps the current item and the scroll position.</summary>
+        private void SetRows(ItemArea area, List<DetailRow> rows)
+        {
+            var grid = _grids[area];
+            var current = RowAt(area, grid.CurrentCell?.RowIndex ?? -1);
+            var currentColumn = grid.CurrentCell?.ColumnIndex ?? -1;
+            var firstRow = grid.FirstDisplayedScrollingRowIndex;
+
+            var wasFilling = _filling;
             _filling = true;
             try
             {
-                var all = details?.ItemsFor(area) ?? new List<TranslationItem>();
-                var rows = area == ItemArea.Fields && details != null
-                    ? ColumnRows(details, grid, search)
-                    : all.Where(i => i.Matches(search) && InScope(i))
-                        .Where(i => !_btnOnlyMissing.Checked || i.IsMissingAny(_languages) || i.Dirty)
-                        .Select(i => CreateDetailRow(grid, i))
-                        .ToList();
-                UiHelpers.Refill(grid, rows.ToArray());
-                UpdatePivotTitle(area);
+                grid.RowCount = 0; // only the number of rows changes – no row objects are built
+                _rows[area] = rows;
+                grid.RowCount = rows.Count;
+
+                if (current != null)
+                {
+                    var index = rows.FindIndex(r => r.Item == current.Item && r.Parent == current.Parent);
+                    if (index < 0) index = rows.FindIndex(r => r.Item == current.Item);
+                    if (index >= 0 && currentColumn >= 0 && currentColumn < grid.ColumnCount && grid.Columns[currentColumn].Visible)
+                        grid.CurrentCell = grid[currentColumn, index];
+                }
+                if (firstRow >= 0 && firstRow < grid.RowCount)
+                {
+                    try { grid.FirstDisplayedScrollingRowIndex = firstRow; } catch (InvalidOperationException) { }
+                }
             }
             finally
             {
-                _filling = false;
+                _filling = wasFilling;
             }
+            grid.Invalidate();
+        }
+
+        private void SortBy(ItemArea area, DataGridViewColumn column)
+        {
+            if (column.SortMode != DataGridViewColumnSortMode.Programmatic) return;
+            CommitPendingEdit();
+            var ascending = !(_sort.TryGetValue(area, out var sort) && sort.column == column.Name && sort.ascending);
+            _sort[area] = (column.Name, ascending);
+            FillGrid(area);
+        }
+
+        private List<DetailRow> SortRows(DataGridView grid, List<DetailRow> rows, string columnName, bool ascending)
+        {
+            if (!grid.Columns.Contains(columnName)) return rows;
+            var column = grid.Columns[columnName];
+            foreach (DataGridViewColumn c in grid.Columns) c.HeaderCell.SortGlyphDirection = SortOrder.None;
+            column.HeaderCell.SortGlyphDirection = ascending ? SortOrder.Ascending : SortOrder.Descending;
+            var keyed = rows.Select(r => (row: r, key: Convert.ToString(CellValue(r, column)) ?? string.Empty));
+            // numbers (choice values) sort as numbers, everything else alphabetically
+            var comparer = Comparer<string>.Create((a, b) =>
+                long.TryParse(a, out var x) && long.TryParse(b, out var y) ? x.CompareTo(y) : StringComparer.CurrentCultureIgnoreCase.Compare(a, b));
+            return (ascending ? keyed.OrderBy(k => k.key, comparer) : keyed.OrderByDescending(k => k.key, comparer)).Select(k => k.row).ToList();
         }
 
         /// <summary>Columns tab: one row per column, plus the places it appears when the column is expanded.</summary>
-        private List<DataGridViewRow> ColumnRows(EntityTranslations details, DataGridView grid, string search)
+        private List<DetailRow> ColumnRows(EntityTranslations details, string search)
         {
-            _childRows.Clear();
             var visible = VisibleOccurrences;
-            var rows = new List<DataGridViewRow>();
+            var rows = new List<DetailRow>();
             foreach (var item in details.FieldItems)
             {
                 var isColumn = item.Kind == ItemKind.AttributeDisplayName;
@@ -802,14 +1068,9 @@ namespace D365Tools.TranslationManager
                     && !occurrences.Any(o => o.CanEdit && (o.IsMissingAny(_languages) || o.Dirty))) continue;
 
                 var expanded = isColumn && _expanded.Contains(ExpandKey(item));
-                rows.Add(CreateDetailRow(grid, item, null, isColumn ? occurrences.Count : -1, expanded));
+                rows.Add(new DetailRow { Item = item, Occurrences = isColumn ? occurrences.Count : -1, Expanded = expanded });
                 if (!expanded) continue;
-                foreach (var occurrence in occurrences)
-                {
-                    var child = CreateDetailRow(grid, occurrence, item);
-                    _childRows.Add(child);
-                    rows.Add(child);
-                }
+                rows.AddRange(occurrences.Select(o => new DetailRow { Item = o, Parent = item }));
             }
             return rows;
         }
@@ -821,13 +1082,15 @@ namespace D365Tools.TranslationManager
                 .Where(o => !(_settings.HiddenOccurrences ?? new string[0]).Contains(o.ToString())));
 
         /// <summary>Expands/collapses the column of a row (a child row toggles its parent).</summary>
-        private void ToggleExpand(DataGridViewRow row, bool? expand = null)
+        private void ToggleExpand(int rowIndex, bool? expand = null)
         {
             var details = CurrentDetails;
-            if (details == null || !(row.Tag is TranslationItem item)) return;
-            var column = item.Kind == ItemKind.AttributeDisplayName && !_childRows.Contains(row)
+            var row = RowAt(ItemArea.Fields, rowIndex);
+            if (details == null || row == null) return;
+            var item = row.Item;
+            var column = row.Parent ?? (item.Kind == ItemKind.AttributeDisplayName
                 ? item
-                : details.FieldItems.FirstOrDefault(i => i.Kind == ItemKind.AttributeDisplayName && i.Attribute == item.Attribute);
+                : details.FieldItems.FirstOrDefault(i => i.Kind == ItemKind.AttributeDisplayName && i.Attribute == item.Attribute));
             if (column == null) return;
             var key = ExpandKey(column);
             var open = expand ?? !_expanded.Contains(key);
@@ -881,8 +1144,7 @@ namespace D365Tools.TranslationManager
             UiTheme.ApplyMenu(_ddExpand);
         }
 
-        private int TopLevelRows(DataGridView grid) =>
-            grid == _grids[ItemArea.Fields] ? grid.Rows.Cast<DataGridViewRow>().Count(r => !_childRows.Contains(r)) : grid.RowCount;
+        private int TopLevelRows(ItemArea area) => _rows.TryGetValue(area, out var rows) ? rows.Count(r => !r.IsChild) : 0;
 
         private void UpdatePivotTitle(ItemArea area)
         {
@@ -890,47 +1152,33 @@ namespace D365Tools.TranslationManager
             var items = details == null ? new List<TranslationItem>()
                 : area == ItemArea.Fields ? details.FieldItems.Concat(details.RelationshipItems).ToList() : details.ItemsFor(area);
             var dirty = items.Any(i => i.Dirty);
-            _pivot.SetText((int)area, details == null ? AreaTitle(area) : $"{AreaTitle(area)} ({TopLevelRows(_grids[area])}){(dirty ? " ●" : "")}");
+            _pivot.SetText((int)area, details == null ? AreaTitle(area) : $"{AreaTitle(area)} ({TopLevelRows(area)}){(dirty ? " ●" : "")}");
         }
 
-        private DataGridViewRow CreateDetailRow(DataGridView grid, TranslationItem item, TranslationItem parent = null, int occurrences = -1, bool expanded = false)
+        /// <summary>What a cell shows – asked by the grid only for the cells on screen.</summary>
+        private static object CellValue(DetailRow row, DataGridViewColumn column)
         {
-            var row = new DataGridViewRow { Tag = item };
-            row.CreateCells(grid);
-            void Set(string column, object value)
-            {
-                var index = grid.Columns.Contains(column) ? grid.Columns[column].Index : -1;
-                if (index >= 0) row.Cells[index].Value = value;
-            }
-
-            if (parent == null)
-            {
-                Set("info1", item.Info1);
-                Set("info2", item.Info2);
-                Set("info3", item.Info3);
-                if (occurrences > 0)
-                {
-                    Set(ExpandColumn, (expanded ? "▾ " : "▸ ") + occurrences);
-                    row.Cells[grid.Columns[ExpandColumn].Index].ToolTipText = expanded
-                        ? "Click to collapse (or press −)."
-                        : $"{occurrences} more place(s) – click to show and translate them here (or press +).";
-                }
-            }
-            else
+            var item = row.Item;
+            if (column.Tag is int lcid) return item.Get(lcid);
+            if (column.Name == ExpandColumn) return row.Occurrences > 0 ? (row.Expanded ? "▾ " : "▸ ") + row.Occurrences : null;
+            if (row.IsChild)
             {
                 var (where, what, detail) = ChildInfo(item);
-                Set("info1", "   ↳ " + where);
-                Set("info2", what);
-                Set("info3", detail);
+                switch (column.Name)
+                {
+                    case "info1": return "   ↳ " + where;
+                    case "info2": return what;
+                    case "info3": return detail;
+                }
+                return null;
             }
-
-            foreach (var lcid in _languages)
+            switch (column.Name)
             {
-                var index = grid.Columns[LangColumnPrefix + lcid].Index;
-                row.Cells[index].Value = item.Get(lcid);
-                row.Cells[index].ToolTipText = CellTooltip(item, lcid);
+                case "info1": return item.Info1;
+                case "info2": return item.Info2;
+                case "info3": return item.Info3;
             }
-            return row;
+            return null;
         }
 
         /// <summary>Texts for a child row under an expanded column.</summary>
@@ -956,34 +1204,13 @@ namespace D365Tools.TranslationManager
             }
         }
 
-        /// <summary>The same text can be shown in several rows/tabs – keep all of them in sync after an edit.</summary>
-        private void SyncItemCells(TranslationItem item)
+        /// <summary>
+        /// The same text can be shown in several rows/tabs (e.g. a form label under its column and in the Forms tab).
+        /// The grids read the values from the items, so a repaint is enough.
+        /// </summary>
+        private void RepaintGrids()
         {
-            var wasFilling = _filling;
-            _filling = true;
-            try
-            {
-                foreach (var grid in _grids.Values)
-                {
-                    foreach (DataGridViewRow row in grid.Rows)
-                    {
-                        if (!(row.Tag is TranslationItem shown) || (shown != item && shown.LinkedItem != item)) continue;
-                        foreach (var lcid in _languages)
-                        {
-                            var cell = row.Cells[grid.Columns[LangColumnPrefix + lcid].Index];
-                            if (cell.IsInEditMode) continue;
-                            var value = shown.Get(lcid);
-                            if (!Equals(cell.Value, value)) cell.Value = value;
-                            cell.ToolTipText = CellTooltip(shown, lcid);
-                        }
-                        grid.InvalidateRow(row.Index);
-                    }
-                }
-            }
-            finally
-            {
-                _filling = wasFilling;
-            }
+            foreach (var grid in _grids.Values) grid.Invalidate();
         }
 
         private string CellTooltip(TranslationItem item, int lcid)
@@ -1001,14 +1228,16 @@ namespace D365Tools.TranslationManager
             if (_selected == null) { _lblDetailTitle.Text = "Select a table on the left"; return; }
             var label = _languages.Select(_selected.Label).FirstOrDefault(l => !string.IsNullOrEmpty(l));
             var name = string.IsNullOrEmpty(label) ? _selected.LogicalName : $"{label} ({_selected.LogicalName})";
-            _lblDetailTitle.Text = CurrentDetails != null ? $"Labels: {name}" : $"Labels: {name} – loading …";
+            _lblDetailTitle.Text = CurrentDetails != null ? $"Labels: {name}"
+                : _loadFailed.Contains(_selected.LogicalName) ? $"Labels: {name} – could not be read (see the log; “Reload table” tries again)"
+                : $"Labels: {name} – loading …";
         }
 
         private void UpdateExplain()
         {
             var grid = ActiveGrid;
             var cell = grid.CurrentCell;
-            var item = cell != null && cell.RowIndex >= 0 ? grid.Rows[cell.RowIndex].Tag as TranslationItem : null;
+            var item = cell != null ? RowAt(ActiveArea, cell.RowIndex)?.Item : null;
             if (item == null)
             {
                 _lblExplainTitle.Text = "What am I changing – and where?";
@@ -1028,10 +1257,11 @@ namespace D365Tools.TranslationManager
         {
             if (e.RowIndex < 0) return;
             var grid = (DataGridView)sender;
-            var row = grid.Rows[e.RowIndex];
-            if (!(row.Tag is TranslationItem item)) return;
+            var row = RowAt(grid, e.RowIndex);
+            if (row == null) return;
+            var item = row.Item;
             var column = grid.Columns[e.ColumnIndex];
-            var isChild = _childRows.Contains(row);
+            var isChild = row.IsChild;
             if (!(column.Tag is int lcid))
             {
                 if (column.Name == ExpandColumn)
@@ -1078,7 +1308,8 @@ namespace D365Tools.TranslationManager
         private void DetailGrid_CellBeginEdit(object sender, DataGridViewCellCancelEventArgs e)
         {
             var grid = (DataGridView)sender;
-            if (!(grid.Columns[e.ColumnIndex].Tag is int) || !(grid.Rows[e.RowIndex].Tag is TranslationItem item))
+            var item = RowAt(grid, e.RowIndex)?.Item;
+            if (!(grid.Columns[e.ColumnIndex].Tag is int) || item == null)
             {
                 e.Cancel = true;
                 return;
@@ -1090,25 +1321,18 @@ namespace D365Tools.TranslationManager
             }
         }
 
-        private void DetailGrid_CellValueChanged(object sender, DataGridViewCellEventArgs e)
+        /// <summary>A typed text was committed (VirtualMode: the grid hands it over, the item holds the value).</summary>
+        private void DetailGrid_CellValuePushed(ItemArea area, DataGridViewCellValueEventArgs e)
         {
-            if (_filling || e.RowIndex < 0) return;
-            var grid = (DataGridView)sender;
-            if (!(grid.Columns[e.ColumnIndex].Tag is int lcid)) return;
-            var row = grid.Rows[e.RowIndex];
-            if (!(row.Tag is TranslationItem item)) return;
-            var cell = row.Cells[e.ColumnIndex];
-            var text = (cell.Value as string ?? string.Empty).Trim();
+            var grid = _grids[area];
+            var item = RowAt(area, e.RowIndex)?.Item;
+            if (item == null || !(grid.Columns[e.ColumnIndex].Tag is int lcid)) return;
+            var text = (e.Value as string ?? string.Empty).Trim();
 
             if (text.Length == 0 && !item.AllowEmpty && item.GetOriginal(lcid).Length > 0)
             {
-                var previous = item.Get(lcid);
-                BeginInvoke(new Action(() =>
-                {
-                    _filling = true;
-                    try { cell.Value = previous; }
-                    finally { _filling = false; }
-                }));
+                // the cell shows the item's value again on the next paint
+                grid.InvalidateCell(e.ColumnIndex, e.RowIndex);
                 SetStatus("A name cannot be empty – input reverted.");
                 return;
             }
@@ -1116,11 +1340,9 @@ namespace D365Tools.TranslationManager
             if (text == item.Get(lcid)) return;
             item.Set(lcid, text);
             item.Error = null;
-            cell.ToolTipText = CellTooltip(item, lcid);
-            grid.InvalidateRow(e.RowIndex);
 
-            SyncItemCells(item); // same text shown elsewhere (e.g. form label under a column and in the Forms tab)
-            foreach (var area in Areas) UpdatePivotTitle(area);
+            RepaintGrids(); // same text shown elsewhere (e.g. form label under a column and in the Forms tab)
+            foreach (var a in Areas) UpdatePivotTitle(a);
             RefreshEntityListRow(item.Entity);
             UpdatePendingCount();
             UpdateExplain();
@@ -1132,7 +1354,29 @@ namespace D365Tools.TranslationManager
 
         private void RebuildSolutionMenu()
         {
-            Menus.FillSolutionMenu(_ddSolution, _solutions, _scope?.Solution, _addToSolution, SelectSolution, add => _addToSolution = add);
+            Menus.FillSolutionMenu(_ddSolution, _solutions, _scope?.Solution, _settings.ChoiceFor(_env?.Url)?.Solutions,
+                _addToSolution, SelectSolution, add => _addToSolution = add);
+        }
+
+        /// <summary>Remembers the tables / solution of this environment for the next start (nothing is loaded automatically then).</summary>
+        private void Remember(Action<ToolSettings, string> change)
+        {
+            if (_env == null) return;
+            change(_settings, _env.Url);
+            _settings.Save(typeof(TranslationManagerPlugin));
+        }
+
+        /// <summary>Status after connecting: points to the last choice in this environment.</summary>
+        private string ConnectedHint()
+        {
+            var choice = _settings.ChoiceFor(_env?.Url);
+            var last = choice != null && choice.SolutionActive && choice.Solutions.Count > 0
+                ? _solutions?.FirstOrDefault(s => s.Id == choice.Solutions[0]) : null;
+            if (last != null)
+                return $"Connected – last time you worked with the solution “{last.FriendlyName}”: Solution → Recently used. Or enter tables and click Load tables.";
+            return choice?.Tables != null
+                ? "Connected – “Tables:” shows your last choice in this environment (empty = all). Click Load tables, or pick a Solution."
+                : "Connected – enter tables (empty = all) or pick a Solution, then click Load tables.";
         }
 
         private async void SelectSolution(SolutionInfo solution)
@@ -1142,28 +1386,40 @@ namespace D365Tools.TranslationManager
                 SetStatus("The solution can be changed once the running save has finished.");
                 return;
             }
+            if (_busy) return;
             if (solution == null)
             {
                 _scope = null;
                 RebuildSolutionMenu();
-                ExecuteMethod(LoadEntities);
+                if (Service == null) ExecuteMethod(LoadEntities);
+                else await LoadTablesAsync(false);
                 return;
             }
             var svc = Service;
             try
             {
-                SolutionScope scope;
-                using (BeginOperation($"Reading the components of “{solution.FriendlyName}” …"))
+                // remembered per connection – choosing the same solution again is instant
+                if (!_scopeCache.TryGetValue(solution.Id, out var scope))
                 {
-                    scope = await Task.Run(() => Solutions.ResolveScope(svc, solution));
+                    var watch = Stopwatch.StartNew();
+                    using (BeginOperation($"Reading the solution “{solution.FriendlyName}” …", ContentArea,
+                               "Which tables, columns, choices and forms belong to it. Read once – choosing it again is instant."))
+                    {
+                        scope = await Task.Run(() => Solutions.ResolveScope(svc, solution));
+                    }
+                    _scopeCache[solution.Id] = scope;
+                    _log.Info($"Solution components read in {watch.Elapsed.TotalSeconds:0.0} s.");
                 }
                 if (svc != Service) return;
                 _scope = scope;
+                Remember((s, url) => s.RememberSolution(url, solution.Id));
                 _log.Info($"Solution “{solution.FriendlyName}”: {scope.Entities.Count} table(s), {scope.Attributes.Count} single column(s)"
                           + (solution.IsManaged ? " – managed: filter only." : _addToSolution ? " – saved changes are added to it." : "."));
                 _txtFilter.Text = string.Empty;
                 RebuildSolutionMenu();
-                LoadEntities();
+                // tables read before (e.g. all, or another solution) come from memory – only missing ones are read
+                await LoadTablesAsync(false);
+                FillDetailGrids();
             }
             catch (Exception ex)
             {
@@ -1232,12 +1488,13 @@ namespace D365Tools.TranslationManager
             var preferred = PreferredLanguage;
             try
             {
-                using (BeginOperation($"Reading labels of {missing.Count} table(s) …"))
+                using (var operation = BeginOperation($"Reading the labels of {missing.Count} table(s) …", ContentArea, "Starting …"))
                 {
                     for (var i = 0; i < missing.Count; i++)
                     {
                         var name = missing[i];
                         SetStatus($"Reading labels {i + 1}/{missing.Count}: {name} …");
+                        operation.Update($"Table {i + 1} of {missing.Count}: {name}");
                         var details = await Task.Run(() => TranslationService.LoadEntity(svc, name, preferred));
                         if (svc != Service) return false;
                         _details[name] = details;
@@ -1259,6 +1516,7 @@ namespace D365Tools.TranslationManager
                 ExecuteMethod(LoadEntities);
                 return;
             }
+            if (!CanTransfer()) return;
             var tables = allTables ? VisibleTables() : _selected != null ? new List<string> { _selected.LogicalName } : new List<string>();
             if (tables.Count == 0)
             {
@@ -1278,22 +1536,117 @@ namespace D365Tools.TranslationManager
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 path = dialog.FileName;
             }
-            if (!await EnsureLoadedAsync(tables)) return;
+            await ExportToFileAsync(tables, path);
+        }
 
-            var items = tables.Where(_details.ContainsKey).SelectMany(t => _details[t].Translatable).Where(InScope).ToList();
+        /// <summary>Reads missing tables, then collects and writes the texts in the background. Returns the number of texts (-1 = failed).</summary>
+        internal async Task<int> ExportToFileAsync(IList<string> tables, string path)
+        {
+            _busy = true; // no reload/save/solution switch meanwhile – the texts are read in the background
+            UpdateCommandState();
             try
             {
-                if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
-                    TranslationTransfer.ExportJson(path, items, _languages, _env?.Name);
-                else
-                    TranslationTransfer.ExportCsv(path, items, _languages);
-                _log.Success($"Exported {items.Count} text(s) of {tables.Count} table(s) in {string.Join(", ", _languages.Select(Languages.Name))} to {path}");
+                if (!await EnsureLoadedAsync(tables)) return -1;
+                var sources = tables.Where(_details.ContainsKey).Select(t => _details[t]).ToList();
+                var languages = _languages.ToList();
+                var envName = _env?.Name;
+                var count = 0;
+                using (BeginOperation($"Exporting {tables.Count} table(s) …", ContentArea, "Writing " + System.IO.Path.GetFileName(path)))
+                {
+                    // collecting + writing in the background: thousands of texts would freeze XrmToolBox
+                    await Task.Run(() =>
+                    {
+                        var items = sources.SelectMany(d => d.Translatable).Where(InScope).ToList();
+                        count = items.Count;
+                        if (path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                            TranslationTransfer.ExportJson(path, items, languages, envName);
+                        else
+                            TranslationTransfer.ExportCsv(path, items, languages);
+                    });
+                }
+                _log.Success($"Exported {count} text(s) of {tables.Count} table(s) in {string.Join(", ", languages.Select(Languages.Name))} to {path}");
                 SetStatus("Export done – translate the file (Excel or an AI tool), then use “Import translations”.");
+                return count;
             }
             catch (Exception ex)
             {
                 _log.Error("Export failed: " + MetadataHelper.ErrorText(ex));
+                return -1;
             }
+            finally
+            {
+                _busy = false;
+                UpdateCommandState();
+            }
+        }
+
+        /// <summary>Result of comparing an import file with the current labels.</summary>
+        internal sealed class ImportComparison
+        {
+            public List<LabelChange> Changes;
+            public int Unknown, Locked;
+        }
+
+        /// <summary>Reads the file, reads missing tables and compares – all heavy work in the background. Null = failed/empty (already told the user).</summary>
+        internal async Task<ImportComparison> CompareFileAsync(string path)
+        {
+            var svc = Service;
+            _busy = true; // no reload/save/solution switch while the file is compared
+            UpdateCommandState();
+            try
+            {
+                List<ImportRow> rows;
+                try
+                {
+                    using (BeginOperation("Reading " + System.IO.Path.GetFileName(path) + " …", ContentArea, "Reading the translations in the file."))
+                        rows = await Task.Run(() => TranslationTransfer.Read(path));
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Import", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return null;
+                }
+                if (rows.Count == 0)
+                {
+                    MessageBox.Show(this, "The file contains no rows.", "Import", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return null;
+                }
+
+                var tables = rows.Select(r => string.IsNullOrEmpty(r.Table) ? r.Key.Split('|')[0] : r.Table).Where(t => !string.IsNullOrEmpty(t)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (!await EnsureLoadedAsync(tables) || svc != Service) return null;
+
+                var sources = _details.Values.ToList();
+                var installed = (_envLanguages?.All ?? _languages).ToList();
+                ImportComparison result;
+                using (BeginOperation($"Comparing {rows.Count} row(s) with the current labels …", ContentArea, "The differences are shown afterwards."))
+                {
+                    result = await Task.Run(() =>
+                    {
+                        var itemsByKey = sources.SelectMany(d => d.Translatable).GroupBy(TranslationTransfer.KeyOf).ToDictionary(g => g.Key, g => g.First());
+                        var changes = TranslationTransfer.Diff(rows, itemsByKey, installed, out var unknown, out var locked);
+                        return new ImportComparison { Changes = changes, Unknown = unknown, Locked = locked };
+                    });
+                }
+                return svc == Service ? result : null;
+            }
+            catch (Exception ex)
+            {
+                _log.Error("Import failed: " + MetadataHelper.ErrorText(ex));
+                return null;
+            }
+            finally
+            {
+                _busy = false;
+                UpdateCommandState();
+            }
+        }
+
+        /// <summary>Export/import read all texts – not while a save writes them or a load replaces them.</summary>
+        private bool CanTransfer()
+        {
+            if (!_saving && !_busy) return true;
+            SetStatus("Please wait until the running save/load has finished.");
+            return false;
         }
 
         private async void ImportLabels()
@@ -1303,6 +1656,7 @@ namespace D365Tools.TranslationManager
                 ExecuteMethod(LoadEntities);
                 return;
             }
+            if (!CanTransfer()) return;
             string path;
             using (var dialog = new OpenFileDialog { Filter = "Translations (*.csv;*.json)|*.csv;*.json|All files (*.*)|*.*" })
             {
@@ -1310,38 +1664,36 @@ namespace D365Tools.TranslationManager
                 path = dialog.FileName;
             }
 
-            List<ImportRow> rows;
-            try
-            {
-                rows = TranslationTransfer.Read(path);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, MetadataHelper.ErrorText(ex), "Import", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-            if (rows.Count == 0)
-            {
-                MessageBox.Show(this, "The file contains no rows.", "Import", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
-            var tables = rows.Select(r => string.IsNullOrEmpty(r.Table) ? r.Key.Split('|')[0] : r.Table).Where(t => !string.IsNullOrEmpty(t)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            if (!await EnsureLoadedAsync(tables)) return;
-
-            var itemsByKey = _details.Values.SelectMany(d => d.Translatable).GroupBy(TranslationTransfer.KeyOf).ToDictionary(g => g.Key, g => g.First());
-            var installed = _envLanguages?.All.ToList() ?? _languages;
-            var changes = TranslationTransfer.Diff(rows, itemsByKey, installed, out var unknown, out var locked);
+            // reading, parsing and comparing in the background – big files would freeze XrmToolBox
+            var comparison = await CompareFileAsync(path);
+            if (comparison == null) return;
+            var changes = comparison.Changes;
+            var unknown = comparison.Unknown;
+            var locked = comparison.Locked;
             var notes = (unknown > 0 ? $" {unknown} row(s) not found in this environment." : "") + (locked > 0 ? $" {locked} locked text(s) skipped." : "");
-            if (changes.Count == 0)
+            var real = changes.Count(c => !c.WhitespaceOnly);
+            var spaces = changes.Count - real;
+            if (real == 0 && spaces == 0)
             {
                 MessageBox.Show(this, $"No differences – the file matches the current labels.{notes}", "Import", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            if (real == 0 && MessageBox.Show(this,
+                    $"No translation changes – the file matches the current labels.{notes}\n\n" +
+                    $"Only {spaces} text(s) differ by a space: in Dynamics they have a space at the start or end (e.g. “{SpaceMark}Name”), " +
+                    "in the file not (Excel and AI tools drop such spaces). The words are the same.\n\n" +
+                    "Show them, so you can remove these spaces in Dynamics if you want?",
+                    "Import", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
-            var (selected, action) = ShowChangePreview($"Import – {System.IO.Path.GetFileName(path)}",
-                $"{changes.Count} text(s) in the file differ from the current labels.{notes} Untick what you do not want. " +
-                "Staged texts turn yellow – you can review them table → column → form, then save (or stage and save at once).",
+            var info = (real > 0
+                           ? $"{real} text(s) in the file differ from the current labels (ticked).{notes} Untick what you do not want. "
+                           : $"No translation changes.{notes} ") +
+                       (spaces > 0
+                           ? $"\n{spaces} row(s) in orange at the end: only a space differs ({SpaceMark} = a space). In Dynamics the text has a space at the start or end, the file not – " +
+                             "the words are the same. Not ticked = nothing changes; tick them only to remove these spaces in Dynamics. "
+                           : "") +
+                       "\nStaged texts turn yellow – you can review them table → column → form, then save (or stage and save at once).";
+            var (selected, action) = ShowChangePreview($"Import – {System.IO.Path.GetFileName(path)}", info,
                 changes, "Current", "From file", new[] { "Stage selected", "Stage selected and save" });
             if (selected.Count == 0) return;
 
@@ -1359,19 +1711,44 @@ namespace D365Tools.TranslationManager
             if (action == "Stage selected and save") SaveChanges();
         }
 
+        private const string SpaceMark = "[space]";
+
+        /// <summary>Leading/trailing spaces written out as [space], so “ Name” and “Name” can be told apart.</summary>
+        private static string ShowSpaces(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            string Marks(int count) => string.Concat(Enumerable.Repeat(SpaceMark, count));
+            var start = text.Length - text.TrimStart().Length;
+            if (start == text.Length) return Marks(text.Length);
+            var end = text.Length - text.TrimEnd().Length;
+            return Marks(start) + text.Substring(start, text.Length - start - end) + Marks(end);
+        }
+
+        private static GridDialog BuildChangePreview(string title, string info, List<LabelChange> changes, string oldHeader, string newHeader, string[] actions)
+        {
+            var dialog = new GridDialog(title, info, new[] { "Table", "Type", "*Where", "Language", "*" + oldHeader, "*" + newHeader }, true);
+            foreach (var change in changes.OrderBy(c => c.WhitespaceOnly).ThenBy(c => c.Item.Entity).ThenBy(c => (int)c.Item.Area)
+                         .ThenBy(c => TranslationTransfer.WhereText(c.Item)).ThenBy(c => c.Lcid))
+            {
+                // spaces-only differences are an optional clean-up, never ticked by default; [space] makes the space visible
+                dialog.AddRow(change, !change.WhitespaceOnly, change.Item.Entity,
+                    change.WhitespaceOnly ? "Only spaces differ" : TranslationTransfer.TypeText(change.Item),
+                    TranslationTransfer.WhereText(change.Item), Languages.Name(change.Lcid),
+                    change.WhitespaceOnly ? ShowSpaces(change.OldValue) : change.OldValue,
+                    change.WhitespaceOnly ? ShowSpaces(change.NewValue) + "   (space removed)" : change.NewValue);
+            }
+            dialog.RowColors = tag => tag is LabelChange c && c.WhitespaceOnly ? (UiTheme.WarnBack, UiTheme.WarnText) : ((Color, Color)?)null;
+            for (var i = 0; i < actions.Length; i++) dialog.AddButton(actions[i], true, null, i == 0);
+            dialog.AddSelectionButtons();
+            return dialog;
+        }
+
         /// <summary>Preview of label changes with check boxes; returns the ticked changes and the clicked action.</summary>
         private (List<LabelChange> selected, string action) ShowChangePreview(string title, string info, List<LabelChange> changes,
             string oldHeader, string newHeader, string[] actions)
         {
-            using (var dialog = new GridDialog(title, info, new[] { "Table", "Type", "*Where", "Language", "*" + oldHeader, "*" + newHeader }, true))
+            using (var dialog = BuildChangePreview(title, info, changes, oldHeader, newHeader, actions))
             {
-                foreach (var change in changes.OrderBy(c => c.Item.Entity).ThenBy(c => (int)c.Item.Area).ThenBy(c => TranslationTransfer.WhereText(c.Item)).ThenBy(c => c.Lcid))
-                {
-                    dialog.AddRow(change, true, change.Item.Entity, TranslationTransfer.TypeText(change.Item), TranslationTransfer.WhereText(change.Item),
-                        Languages.Name(change.Lcid), change.OldValue, change.NewValue);
-                }
-                for (var i = 0; i < actions.Length; i++) dialog.AddButton(actions[i], true, null, i == 0);
-                dialog.AddSelectionButtons();
                 if (dialog.ShowDialog(this) != DialogResult.OK || dialog.ChosenAction == null) return (new List<LabelChange>(), null);
                 return (dialog.CheckedTags.Cast<LabelChange>().ToList(), dialog.ChosenAction);
             }
@@ -1394,7 +1771,20 @@ namespace D365Tools.TranslationManager
             }
             if (!await EnsureLoadedAsync(tables)) return;
 
-            IOrganizationService targetService = target.ServiceClient ?? target.GetCrmServiceClient(false);
+            IOrganizationService targetService;
+            try
+            {
+                // signing in to the other environment can take a while – XrmToolBox stays responsive
+                using (BeginOperation($"Connecting to {target.ConnectionName} …", ContentArea, "Signing in to the other environment."))
+                {
+                    targetService = await DataverseConnections.ConnectAsync(target);
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error($"No connection to {target.ConnectionName}: {MetadataHelper.ErrorText(ex)}");
+                return;
+            }
             if (targetService == null)
             {
                 _log.Error($"No connection to {target.ConnectionName}.");
@@ -1408,7 +1798,8 @@ namespace D365Tools.TranslationManager
             var changes = new List<LabelChange>();
             var problems = new List<string>();
 
-            using (BeginOperation($"Comparing {tables.Count} table(s) with {targetEnv.Name} …"))
+            using (BeginOperation($"Comparing {tables.Count} table(s) with {targetEnv.Name} …", ContentArea,
+                       "Reading the labels in the other environment – the differences are shown afterwards."))
             {
                 await Task.Run(() =>
                 {
@@ -1461,7 +1852,7 @@ namespace D365Tools.TranslationManager
                 foreach (var item in items) item.Snapshot = null;
                 return;
             }
-            await RunPlanAsync(targetService, targetEnv.Name, plan, items, _btnPublish.Checked, null, false);
+            await RunPlanAsync(targetService, targetEnv, plan, items, _btnPublish.Checked, null, false);
         }
 
         #endregion
@@ -1473,7 +1864,7 @@ namespace D365Tools.TranslationManager
         private async void SaveChanges()
         {
             if (_saving || _busy || Service == null) return;
-            foreach (var g in _grids.Values.Where(g => g.IsCurrentCellInEditMode)) g.EndEdit();
+            CommitPendingEdit();
 
             var dirty = AllDirty().ToList();
             if (dirty.Count == 0)
@@ -1511,25 +1902,26 @@ namespace D365Tools.TranslationManager
 
             // From here on you can keep working: the snapshots are what gets written,
             // anything you change meanwhile stays yellow and goes with the next save.
-            await RunPlanAsync(Service, _env.Name, plan, dirty, publish, solution, true);
+            await RunPlanAsync(Service, _env, plan, dirty, publish, solution, true);
         }
 
         private string SolutionForSave =>
             _scope != null && !_scope.Solution.IsManaged && _addToSolution ? _scope.Solution.UniqueName : null;
 
         /// <summary>Runs a save plan in the background – for the main environment or a "Copy to" target.</summary>
-        private async Task RunPlanAsync(IOrganizationService svc, string envName, List<TranslationService.SaveOperation> plan,
+        private async Task RunPlanAsync(IOrganizationService svc, DataverseEnvironment env, List<TranslationService.SaveOperation> plan,
             List<TranslationItem> dirty, bool publish, string solution, bool isMain)
         {
+            var envName = env?.Name ?? "?";
+            var envUrl = env?.Url;
             _saving = true;
             UpdateCommandState();
             if (isMain) RefreshDetailVisuals();
             var total = plan.Count + (publish ? 1 : 0);
             int done = 0, failed = 0;
-            _progress.Style = ProgressBarStyle.Blocks;
-            _progress.Maximum = Math.Max(1, total);
-            _progress.Value = 0;
-            _progress.Visible = true;
+            // coloured strip under the toolbar: obvious that a save runs, and that you can keep working
+            var activity = _activity.Begin($"Saving {dirty.Count} text(s) in {envName} … you can keep working.", true, out var report);
+            report($"Saving in {envName}: 0 of {total} step(s) … you can keep working.", 0, Math.Max(1, total));
 
             var progress = new Progress<SaveProgress>(p =>
             {
@@ -1537,16 +1929,18 @@ namespace D365Tools.TranslationManager
                 if (!p.IsStep)
                 {
                     _lblStatus.Text = p.Message;
+                    report($"{envName}: {p.Message}", done, Math.Max(1, total));
                     if (p.Success) _log.Info(p.Message); else _log.Error(p.Message);
                     return;
                 }
                 done++;
                 if (!p.Success) failed++;
-                _progress.Value = Math.Min(done, _progress.Maximum);
                 _lblStatus.Text = $"[{envName}] Saving {done}/{total} – {p.Message}  (you can keep working)";
+                report($"Saving in {envName}: {done} of {total} – {p.Message}   (you can keep working)", done, Math.Max(1, total));
                 if (p.Success) _log.Success($"[{envName}] {p.Message}"); else _log.Error($"[{envName}] {p.Message}");
-                UpdatePendingCount();
-                if (isMain) RefreshDetailVisuals();
+                // pending count + colours: coalesced (a save can have thousands of steps)
+                _visualsMain |= isMain;
+                if (!_visualTimer.Enabled) _visualTimer.Start();
             });
 
             var sw = Stopwatch.StartNew();
@@ -1557,7 +1951,7 @@ namespace D365Tools.TranslationManager
                 {
                     // own connection: loading other tables meanwhile is not queued behind the save
                     var saveService = MetadataHelper.ForBackgroundWork(svc, out var owned);
-                    try { TranslationService.Execute(saveService, plan, publish, progress, solution, (item, error) => LogChange(envName, item, error, solution)); }
+                    try { TranslationService.Execute(saveService, plan, publish, progress, solution, (item, error) => LogChange(envName, envUrl, item, error, solution)); }
                     finally { owned?.Dispose(); }
                 });
             }
@@ -1570,14 +1964,16 @@ namespace D365Tools.TranslationManager
                 await Task.Yield();
                 foreach (var item in dirty) item.Snapshot = null;
                 _saving = false;
-                _progress.Visible = false;
+                activity.Dispose();
+                _visualTimer.Stop();
+                _visualsMain = false;
                 if (isMain)
                 {
                     SyncEntityListLabels();
                     RefreshDetailVisuals();
                 }
                 UpdatePendingCount();
-                var remaining = AllDirty().Count();
+                var remaining = _pendingCount;
                 var msg = failed == 0
                     ? $"[{envName}] Done: {dirty.Count} text(s) saved in {sw.Elapsed.TotalSeconds:0} s."
                     : $"[{envName}] Done with {failed} error(s) – see the log" + (isMain ? "; affected cells are red." : ".");
@@ -1587,13 +1983,14 @@ namespace D365Tools.TranslationManager
             }
         }
 
-        private void LogChange(string envName, TranslationItem item, string error, string solution)
+        private void LogChange(string envName, string envUrl, TranslationItem item, string error, string solution)
         {
             foreach (var pair in item.Snapshot ?? new Dictionary<int, string>())
             {
                 _changeLog.Add(new ChangeLogEntry
                 {
                     Environment = envName,
+                    EnvironmentUrl = envUrl,
                     Table = item.Entity,
                     Component = TranslationTransfer.TypeText(item),
                     Where = TranslationTransfer.WhereText(item),
@@ -1609,28 +2006,22 @@ namespace D365Tools.TranslationManager
         /// <summary>Updates colours, tooltips, tab titles and the table list in place – no refill, so typing is not interrupted.</summary>
         private void RefreshDetailVisuals()
         {
-            foreach (var area in Areas)
-            {
-                var grid = _grids[area];
-                foreach (DataGridViewRow row in grid.Rows)
-                {
-                    if (!(row.Tag is TranslationItem item)) continue;
-                    foreach (var lcid in _languages)
-                        row.Cells[grid.Columns[LangColumnPrefix + lcid].Index].ToolTipText = CellTooltip(item, lcid);
-                }
-                grid.Invalidate();
-                UpdatePivotTitle(area);
-            }
-            foreach (var entity in _details.Keys.ToList()) RefreshEntityListRow(entity);
+            // values, colours and tooltips are read from the items when painted
+            RepaintGrids();
+            foreach (var area in Areas) UpdatePivotTitle(area);
+            // one pass over the listed rows (not one row search per loaded table)
+            foreach (DataGridViewRow row in _gridEntities.Rows)
+                if (row.Tag is EntityListItem item && _details.ContainsKey(item.LogicalName)) RefreshEntityListRow(row);
             UpdateExplain();
         }
 
         private void SyncEntityListLabels()
         {
+            var byName = _entityList.GroupBy(e => e.LogicalName, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
             foreach (var details in _details.Values)
             {
                 var name = details.EntityItems.FirstOrDefault(i => i.Kind == ItemKind.EntityDisplayName);
-                var listItem = _entityList.FirstOrDefault(e => e.LogicalName == details.LogicalName);
+                byName.TryGetValue(details.LogicalName, out var listItem);
                 if (name == null || listItem == null) continue;
                 foreach (var pair in name.Original) listItem.Labels[pair.Key] = pair.Value;
             }
@@ -1650,32 +2041,39 @@ namespace D365Tools.TranslationManager
 
         #region Status
 
-        private IDisposable BeginOperation(string message)
+        /// <summary>
+        /// A running action: status bar + either an overlay over <paramref name="cover"/> (that area waits for it)
+        /// or the coloured activity strip under the toolbar.
+        /// </summary>
+        private Operation BeginOperation(string message, Control cover = null, string detail = null)
         {
+            if (IsDisposed) return new Operation(null, null); // tool closed while something was still running
             _operations++;
             SetStatus(message);
-            if (!_saving)
-            {
-                _progress.Style = ProgressBarStyle.Marquee;
-                _progress.Visible = true;
-            }
-            return new ActionDisposable(() =>
-            {
-                _operations--;
-                if (_operations == 0 && !_saving)
+            var overlay = cover != null ? BusyOverlay.Cover(cover, message, detail ?? "Please wait …") : null;
+            var activity = cover == null ? _activity.Begin(message) : null;
+            return new Operation(
+                text =>
                 {
-                    _progress.Visible = false;
-                    _progress.Style = ProgressBarStyle.Blocks;
-                    SetStatus("Ready.");
-                }
-            });
+                    overlay?.Update(text);
+                    activity?.Update(message + "  " + text);
+                },
+                () =>
+                {
+                    overlay?.Dispose();
+                    activity?.Dispose();
+                    _operations--;
+                    if (_operations == 0 && !_saving) SetStatus("Ready.");
+                });
         }
 
         private void SetStatus(string text) => _lblStatus.Text = text;
 
+        private int _pendingCount;
+
         private void UpdatePendingCount()
         {
-            var count = AllDirty().Count();
+            var count = _pendingCount = AllDirty().Count();
             _btnSave.Text = $"Save ({count})";
             _lblPending.Text = count > 0 ? $"{count} unsaved change(s)" : string.Empty;
             UpdateCommandState();
@@ -1689,7 +2087,8 @@ namespace D365Tools.TranslationManager
             _btnReloadEntity.Enabled = !_saving && _selected != null;
             _btnSave.Enabled = !_busy && !_saving && pending;
             _btnDiscard.Enabled = !_saving && pending;
-            _ddSolution.Enabled = !_saving;
+            _ddSolution.Enabled = !_saving && !_busy;
+            _txtFilter.Enabled = !_busy;
             _ddCopy.Enabled = !_saving && !_busy;
             _ddTransfer.Enabled = !_busy;
         }

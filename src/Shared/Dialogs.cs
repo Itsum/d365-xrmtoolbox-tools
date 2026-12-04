@@ -1,7 +1,7 @@
 using System;
 using System.Windows.Forms;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     internal static class Dialogs
     {

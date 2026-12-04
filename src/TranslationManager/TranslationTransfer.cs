@@ -4,11 +4,11 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
-using D365Tools.Shared;
+using Itsum.Shared;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-namespace D365Tools.TranslationManager
+namespace Itsum.TranslationManager
 {
     /// <summary>One text that changes (import, copy to another environment).</summary>
     internal sealed class LabelChange
@@ -17,6 +17,12 @@ namespace D365Tools.TranslationManager
         public int Lcid;
         public string OldValue;
         public string NewValue;
+
+        /// <summary>
+        /// The texts only differ by leading/trailing spaces (Excel and AI tools often drop them).
+        /// Not a real change – offered unticked as an optional clean-up (NewValue = the trimmed current text).
+        /// </summary>
+        public bool WhitespaceOnly;
     }
 
     internal sealed class ImportRow
@@ -95,12 +101,12 @@ namespace D365Tools.TranslationManager
         {
             var root = new JObject
             {
-                ["tool"] = "D365 Translation Manager",
+                ["tool"] = "Itsum Translation Manager",
                 ["environment"] = environment,
                 ["exported"] = DateTime.Now.ToString("s"),
                 ["languages"] = new JObject(languages.Select(l => new JProperty(l.ToString(), Languages.Name(l)))),
                 ["instructions"] = "Fill in or correct the texts in 'labels' (key = language code). Do not change 'key'. " +
-                                   "Keep the meaning short like UI labels. Then import this file in the D365 Translation Manager.",
+                                   "Keep the meaning short like UI labels. Then import this file in the Itsum Translation Manager.",
                 ["items"] = new JArray(items.Select(i => new JObject
                 {
                     ["key"] = KeyOf(i),
@@ -198,7 +204,9 @@ namespace D365Tools.TranslationManager
                         locked++;
                         continue;
                     }
-                    changes.Add(new LabelChange { Item = item, Lcid = pair.Key, OldValue = current, NewValue = value });
+                    // " Name" in Dynamics vs. "Name" in the file: same text – only offer to remove the spaces
+                    var whitespaceOnly = value == current.Trim();
+                    changes.Add(new LabelChange { Item = item, Lcid = pair.Key, OldValue = current, NewValue = value, WhitespaceOnly = whitespaceOnly });
                 }
             }
             return changes;

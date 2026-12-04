@@ -6,13 +6,15 @@ using System.Linq;
 using System.Text;
 using System.Windows.Forms;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     /// <summary>One saved (or failed) change – for change management / documentation.</summary>
     internal sealed class ChangeLogEntry
     {
         public DateTime Time { get; set; } = DateTime.Now;
+        /// <summary>Name of the XrmToolBox connection (only local – the URL identifies the environment).</summary>
         public string Environment { get; set; }
+        public string EnvironmentUrl { get; set; }
         public string Table { get; set; }
         public string Component { get; set; }
         public string Where { get; set; }
@@ -51,10 +53,12 @@ namespace D365Tools.Shared
             {
                 if (dialog.ShowDialog(owner) != DialogResult.OK) return;
                 Csv.Write(dialog.FileName,
-                    new[] { "Time", "Environment", "Table", "Component", "Where", "Language", "Old value", "New value", "Result", "Solution" },
+                    // the URL identifies the environment for everyone; the connection name is only meaningful on this PC
+                    new[] { "Time", "Environment URL", "Table", "Component", "Where", "Language", "Old value", "New value", "Result", "Solution", "Connection name" },
                     Entries.Select(e => new[]
                     {
-                        e.Time.ToString("yyyy-MM-dd HH:mm:ss"), e.Environment, e.Table, e.Component, e.Where, e.Language, e.OldValue, e.NewValue, e.Result, e.Solution
+                        e.Time.ToString("yyyy-MM-dd HH:mm:ss"), string.IsNullOrEmpty(e.EnvironmentUrl) ? e.Environment : e.EnvironmentUrl,
+                        e.Table, e.Component, e.Where, e.Language, e.OldValue, e.NewValue, e.Result, e.Solution, e.Environment
                     }));
             }
         }

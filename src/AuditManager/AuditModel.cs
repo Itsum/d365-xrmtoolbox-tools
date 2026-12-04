@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using D365Tools.Shared;
+using Itsum.Shared;
 
-namespace D365Tools.AuditManager
+namespace Itsum.AuditManager
 {
     /// <summary>Audit state of one table or column in exactly one environment.</summary>
     internal sealed class AuditFlag

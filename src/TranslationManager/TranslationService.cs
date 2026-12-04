@@ -2,13 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Xml.Linq;
-using D365Tools.Shared;
+using Itsum.Shared;
 using Microsoft.Xrm.Sdk;
 using Microsoft.Xrm.Sdk.Messages;
 using Microsoft.Xrm.Sdk.Metadata;
 using Microsoft.Xrm.Sdk.Query;
 
-namespace D365Tools.TranslationManager
+namespace Itsum.TranslationManager
 {
     /// <summary>Loads the labels of a table and writes changed labels back (runs on a background thread).</summary>
     internal static class TranslationService

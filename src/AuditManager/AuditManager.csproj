@@ -4,13 +4,15 @@
     <TargetFramework>net48</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
     <LangVersion>latest</LangVersion>
-    <RootNamespace>D365Tools.TranslationManager</RootNamespace>
-    <AssemblyName>D365Tools.TranslationManager</AssemblyName>
-    <Product>D365 Translation Manager</Product>
-    <Description>XrmToolBox tool: view and edit labels of tables, columns, choices and forms in all installed languages.</Description>
-    <!-- NuGet package for the XrmToolBox Tool Library: dotnet pack (see pack.ps1) -->
-    <NuspecFile>D365TranslationManager.nuspec</NuspecFile>
-    <NuspecProperties>version=$(Version);authors=$(Authors);copyright=$(Copyright);repositoryUrl=$(RepositoryUrl);configuration=$(Configuration)</NuspecProperties>
+    <RootNamespace>Itsum.AuditManager</RootNamespace>
+    <AssemblyName>Itsum.AuditManager</AssemblyName>
+    <Product>Itsum Audit Manager</Product>
+    <Description>XrmToolBox tool: compare and change auditing of tables and columns across several environments.</Description>
+    <!-- This tool's version = package version = DLL version (Tool Library requirement). 4 parts, must not end with .0.
+         Released on its own with the GitHub release tag AuditManager-v<Version> (see README → Release). -->
+    <Version>1.2026.12.2</Version>
+    <!-- NuGet package for the XrmToolBox Tool Library: dotnet pack (see pack.ps1); tokens come from Directory.Build.targets -->
+    <NuspecFile>AuditManager.nuspec</NuspecFile>
     <NoWarn>$(NoWarn);NU5100;NU5128</NoWarn>
   </PropertyGroup>
 

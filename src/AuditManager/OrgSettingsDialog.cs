@@ -1,10 +1,10 @@
 using System;
 using System.Linq;
 using System.Windows.Forms;
-using D365Tools.Shared;
+using Itsum.Shared;
 using Label = System.Windows.Forms.Label;
 
-namespace D365Tools.AuditManager
+namespace Itsum.AuditManager
 {
     /// <summary>Organization-wide audit settings of one environment: on/off, user access logging, retention.</summary>
     internal sealed class OrgSettingsDialog : Form

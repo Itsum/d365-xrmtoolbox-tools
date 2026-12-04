@@ -5,7 +5,7 @@ using System.Linq;
 using System.Windows.Forms;
 using Label = System.Windows.Forms.Label;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     /// <summary>
     /// Themed dialog with an info text and a grid – used for change previews (with check boxes),
@@ -16,11 +16,24 @@ namespace D365Tools.Shared
         private const string CheckColumn = "chk";
         private readonly bool _checkable;
         private readonly FlowLayoutPanel _buttons;
+        private readonly DataGridView _grid;
+        /// <summary>Rows added but not in the grid yet – added in one go (one by one takes seconds for thousands of rows).</summary>
+        private readonly List<DataGridViewRow> _pending = new List<DataGridViewRow>();
 
-        public DataGridView Grid { get; }
+        public DataGridView Grid
+        {
+            get
+            {
+                FlushRows();
+                return _grid;
+            }
+        }
 
         /// <summary>Text of the button the user clicked (null = closed/cancelled).</summary>
         public string ChosenAction { get; private set; }
+
+        /// <summary>Optional colours per row (by tag) – evaluated when painted, so they follow the theme.</summary>
+        public Func<object, (Color back, Color fore)?> RowColors { get; set; }
 
         public GridDialog(string title, string info, string[] columns, bool checkable)
         {
@@ -34,9 +47,28 @@ namespace D365Tools.Shared
             Font = UiTheme.Regular;
 
             var infoLabel = UiTheme.Role(new Label { Text = info, Dock = DockStyle.Top, Height = 54, Padding = new Padding(12, 8, 12, 4), AutoEllipsis = true }, UiRole.Explain);
+            // the info text gets as many lines as it needs (up to a limit)
+            void FitInfo()
+            {
+                var width = Math.Max(200, ClientSize.Width - infoLabel.Padding.Horizontal);
+                var size = TextRenderer.MeasureText(infoLabel.Text, infoLabel.Font, new Size(width, int.MaxValue), TextFormatFlags.WordBreak);
+                infoLabel.Height = Math.Min(170, Math.Max(40, size.Height + infoLabel.Padding.Vertical + 4));
+            }
+            Load += (s, e) => FitInfo();
+            Resize += (s, e) => FitInfo();
 
-            Grid = new DataGridView { Dock = DockStyle.Fill, SelectionMode = DataGridViewSelectionMode.FullRowSelect, MultiSelect = true };
+            _grid = new DataGridView { Dock = DockStyle.Fill, SelectionMode = DataGridViewSelectionMode.FullRowSelect, MultiSelect = true };
             UiTheme.StyleGrid(Grid);
+            Grid.CellFormatting += (s, e) =>
+            {
+                if (RowColors == null || e.RowIndex < 0) return;
+                var colors = RowColors(Grid.Rows[e.RowIndex].Tag);
+                if (colors == null) return;
+                e.CellStyle.BackColor = colors.Value.back;
+                e.CellStyle.ForeColor = colors.Value.fore;
+                e.CellStyle.SelectionBackColor = UiTheme.SelectedOf(colors.Value.back);
+                e.CellStyle.SelectionForeColor = colors.Value.fore;
+            };
             if (checkable)
             {
                 var check = UiTheme.CheckColumn(CheckColumn, "", 34);
@@ -78,7 +110,7 @@ namespace D365Tools.Shared
         public void AddRow(object tag, bool check, params string[] values)
         {
             var row = new DataGridViewRow { Tag = tag };
-            row.CreateCells(Grid);
+            row.CreateCells(_grid);
             var offset = 0;
             if (_checkable)
             {
@@ -86,7 +118,21 @@ namespace D365Tools.Shared
                 offset = 1;
             }
             for (var i = 0; i < values.Length && i + offset < row.Cells.Count; i++) row.Cells[i + offset].Value = values[i];
-            Grid.Rows.Add(row);
+            _pending.Add(row);
+        }
+
+        private void FlushRows()
+        {
+            if (_pending.Count == 0) return;
+            var rows = _pending.ToArray();
+            _pending.Clear();
+            _grid.Rows.AddRange(rows);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            FlushRows();
+            base.OnShown(e);
         }
 
         /// <summary>Adds a button; buttons are laid out right to left in the order they are added.</summary>
@@ -126,11 +172,20 @@ namespace D365Tools.Shared
 
         private void SetAll(bool value)
         {
-            foreach (DataGridViewRow r in Grid.Rows) r.Cells[CheckColumn].Value = value;
+            Grid.SuspendLayout();
+            try
+            {
+                foreach (DataGridViewRow r in Grid.Rows) r.Cells[CheckColumn].Value = value;
+            }
+            finally
+            {
+                Grid.ResumeLayout();
+            }
         }
 
         protected override void OnLoad(EventArgs e)
         {
+            FlushRows();
             base.OnLoad(e);
             UiTheme.Apply(this);
             BackColor = UiTheme.Surface;

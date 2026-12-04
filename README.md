@@ -1,17 +1,19 @@
-# D365 Audit Manager & D365 Translation Manager
+# Itsum Audit Manager & Itsum Translation Manager
 
-Two [XrmToolBox](https://www.xrmtoolbox.com) tools for Dynamics 365 / Dataverse.
+Two [XrmToolBox](https://www.xrmtoolbox.com) tools for Dynamics 365 / Dataverse by Mustafa Ulus (Itsum) – formerly “D365 Audit Manager” / “D365 Translation Manager”.
 
 | Tool | What it does |
 |---|---|
-| **D365 Audit Manager** | Shows organization, table and column auditing for several environments (e.g. DEV / TEST / PROD) side by side, highlights differences, lets you tick/untick or copy settings between environments, and saves in the background. |
-| **D365 Translation Manager** | Shows the labels of tables, columns, choices and forms in any installed language, lets you edit them inline, explains for every cell *what* you change and *where* it is stored, and saves in the background. |
+| **Itsum Audit Manager** | Shows organization, table and column auditing for several environments (e.g. DEV / TEST / PROD) side by side, highlights differences, lets you tick/untick or copy settings between environments, and saves in the background. |
+| **Itsum Translation Manager** | Shows the labels of tables, columns, choices and forms in any installed language, lets you edit them inline, explains for every cell *what* you change and *where* it is stored, and saves in the background. |
 
-Both tools: **solution-aware** (filter by a solution, add saved changes to an unmanaged solution) · **change log** export (CSV: what changed where, old → new) ·
+Both tools: **solution-aware** (filter by a solution – searchable, also with hundreds of solutions – and add saved changes to an unmanaged solution) ·
+**change log** export (CSV: what changed where, old → new) ·
 display names in the **base language + first additional language** by default, more languages via the **Languages** menu (remembered per tool) ·
+the **last tables / solutions per environment** are suggested on the next start (nothing loads until you click Load) · **Ctrl+F** jumps to the search box ·
 **light and dark theme** · saving runs in the background on its own connection – keep working, open other tables meanwhile · only what changed is published.
 
-## D365 Audit Manager
+## Itsum Audit Manager
 
 | Light | Dark |
 |---|---|
@@ -33,10 +35,11 @@ display names in the **base language + first additional language** by default, m
 
 - **Right-click an environment column header**: enable/disable all visible rows there, or undo.
 - **Align**: copy the settings of the selected tables (incl. all columns) from one environment to others, e.g. DEV → TEST + PROD.
-- **Only differences**, **Hide locked** (audit setting locked by a managed property), search boxes.
+- **Only differences**, **Hide locked** (audit setting locked by a managed property), search boxes (Ctrl+F).
 - Select several rows + Space toggles them together in the current environment column.
 - The environment bar shows **organization-wide auditing**; if it is off you can enable it there. A column is only audited when organization **and** table **and** column auditing are on – tooltips point this out.
-- **Solution**: pick a solution (read from the main environment) to load only its tables/columns. With an unmanaged solution, saved changes in the main environment are added to it (table without subcomponents + changed columns) – so audit settings travel to TEST/PROD with the solution.
+- **Solution**: *Choose a solution…* (search by name; unmanaged first, managed on request) or one of the recently used ones – only its tables/columns are loaded (read from the main environment). With an unmanaged solution, saved changes in the main environment are added to it (table without subcomponents + changed columns) – so audit settings travel to TEST/PROD with the solution.
+- **Audit data → Export comparison (CSV)**: organization auditing plus every shown table and all its columns, one column per environment (on / off / missing, locked, unsaved) and a “differs” flag – for documentation or sign-off. Uses the current filters.
 - **Audit data** (per environment): organization audit settings (auditing on/off, log user access, retention period), **audit log size per table** (record counts; size in GB is in the admin center → Capacity), and the **audit history of a record** (who changed which column when, old → new; exportable).
 - **Change log**: everything saved in this session (environment, table, column, old → new, result, solution) as CSV.
 
@@ -44,13 +47,13 @@ display names in the **base language + first additional language** by default, m
 Per table/column: `RetrieveEntity`/`RetrieveAttribute` → set `IsAuditEnabled` → `UpdateEntity`/`UpdateAttribute`;
 then one `PublishXml` per environment for the affected tables only.
 
-## D365 Translation Manager
+## Itsum Translation Manager
 
 | Light | Dark |
 |---|---|
 | ![Translation Manager – light](docs/screenshots/translation-manager-light.png) | ![Translation Manager – dark](docs/screenshots/translation-manager-dark.png) |
 
-1. Connect to an environment – the table list loads automatically.
+1. Connect to an environment, enter tables, e.g. `account, contact` (empty = all), or pick a **Solution** → **Load tables** (F5).
 2. Pick a table → tabs **Table**, **Columns**, **Choices**, **Forms**.
 3. Type in a language column (double-click / F2) → yellow → **Save** (Ctrl+S).
 
@@ -73,7 +76,8 @@ Every row is the same text as in the other tabs – edit it in either place.
 Why it is fast: changes are batched (one request per table / column / choice value / form, `MergeLabels` so other languages stay untouched)
 and published **once** at the end for the affected components – in the background, while you keep working (cells being saved are blue).
 
-Filters: **Only missing** (pink = missing text in a selected language), search across all tabs.
+Filters: **Tables with ! only** (tables whose display name is missing in a selected language), **Only missing** (pink = missing text in a selected language),
+search across all tabs (Ctrl+F).
 Grey cells are locked (`IsRenameable = false` or a non-customizable choice).
 
 **Solution:** pick a solution to see only its tables, columns, choices, forms and relationships. With an unmanaged solution,
@@ -96,36 +100,64 @@ Not covered: view names, sitemap titles, dashboards, business process flows, web
 
 ## Install
 
-- **From the Tool Library** (after publishing): search for “D365 Audit Manager” / “D365 Translation Manager”.
+- **From the Tool Library** (after publishing): search for “Itsum Audit Manager” / “Itsum Translation Manager”.
 - **Manually / for testing:** see [TESTING.md](TESTING.md) – `deploy.ps1` builds and copies the DLLs into XrmToolBox's `Plugins` folder.
 
 ## Build
 
-Requirements: .NET SDK 6 or later (builds .NET Framework 4.8 via reference assemblies – no Visual Studio needed; VS 2022 opens `D365Tools.sln` as well).
+Requirements: .NET SDK 6 or later (builds .NET Framework 4.8 via reference assemblies – no Visual Studio needed; VS 2022 opens `ItsumTools.sln` as well).
 
 ```powershell
-dotnet build D365Tools.sln -c Release
+dotnet build ItsumTools.sln -c Release
 ```
 
 ```
-Directory.Build.props        repository URL, author, version – used by DLLs and NuGet packages
-src/Shared/                  shared code (metadata, solutions, change log/CSV, theme, languages, dialogs), compiled into both DLLs
-src/D365AuditManager/        tool 1 (MultipleConnectionsPluginControlBase) + .nuspec
-src/D365TranslationManager/  tool 2 (MultipleConnectionsPluginControlBase – extra connections = “Copy to” targets) + .nuspec
-.github/workflows/publish.yml  GitHub release → build, check and publish both packages to nuget.org (trusted publishing)
+Directory.Build.props        repository URL and author – shared by all tools (DLLs and NuGet packages)
+Directory.Build.targets      per tool: project/Help link to its README section, NuGet tokens
+src/Shared/                  shared code (metadata, solutions, change log/CSV, theme, languages, dialogs), compiled into every DLL
+src/<Tool>/                  one folder per tool: <Tool>.csproj (incl. its own <Version>) + <Tool>.nuspec (release notes)
+src/AuditManager/            Itsum Audit Manager (MultipleConnectionsPluginControlBase)
+src/TranslationManager/      Itsum Translation Manager (MultipleConnectionsPluginControlBase – extra connections = “Copy to” targets)
+.github/workflows/publish.yml  GitHub release → build, check and publish the released tool to nuget.org (trusted publishing)
+tools/ToolProjects.ps1       finds the tools under src/ (used by deploy.ps1, pack.ps1 and the workflow)
 tools/UiPreview/             screenshots + smoke test without Dataverse (see TESTING.md)
 tools/generate-icons.ps1     tool logos (PluginIcons.cs + docs/icons/*.png)
-deploy.ps1                   build + copy into an XrmToolBox Plugins folder
-pack.ps1                     NuGet packages for the Tool Library + checklist validation
+deploy.ps1                   build + copy all tools into an XrmToolBox Plugins folder
+pack.ps1                     NuGet packages for the Tool Library + checklist validation (-Tool <Tool> for one)
 ```
 
-Both DLLs are self-contained (no extra assemblies in the Plugins folder).
+Every DLL is self-contained (no extra assemblies in the Plugins folder).
+
+## Release
+
+Every tool has its own version and is released on its own – a new version of one tool shows no update for the others.
+
+1. Raise `<Version>` in `src/<Tool>/<Tool>.csproj` (4 parts, e.g. `1.2026.12.3`, must not end with `.0`) and write the `<releaseNotes>` in `src/<Tool>/<Tool>.nuspec`.
+2. Check the package: `powershell -ExecutionPolicy Bypass -File pack.ps1 -Tool <Tool>`. Commit and push.
+3. GitHub → **Releases → Draft a new release** → tag **`<Tool>-v<Version>`**, e.g. `AuditManager-v1.2026.12.3`, title e.g. “Itsum Audit Manager 1.2026.12.3” → **Publish release**.
+   The workflow publishes only that tool to nuget.org; the Tool Library picks it up from there.
+
+`src/Shared` is compiled into every tool. After a change there, raise the versions of the tools you want to ship –
+a tag **`v<Version>`** publishes every tool whose version is exactly that.
+
+## Adding a tool
+
+`deploy.ps1`, `pack.ps1` and the release workflow find every folder `src/<Name>/` with `<Name>.csproj` and `<Name>.nuspec` on their own.
+
+1. Copy `src/AuditManager/AuditManager.csproj` and `.nuspec` to `src/<Name>/<Name>.*` and adjust: `AssemblyName`/`RootNamespace` `Itsum.<Name>`,
+   `Product` “Itsum &lt;Readable name&gt;”, `<Version>`, `NuspecFile`; in the nuspec id `Itsum.<Name>`, title, description, release notes, tags (incl. `Itsum`), icon and readme files.
+2. `dotnet sln ItsumTools.sln add src/<Name>/<Name>.csproj`
+3. Plugin class with `ExportMetadata("Name", "Itsum <Readable name>")`; logos via `tools/generate-icons.ps1`; `docs/nuget/README-<Name>.md`.
+4. A section **`## Itsum <Readable name>`** in this README – the tool's project page (nuget.org, Tool Library) and Help in XrmToolBox point to it
+   (`pack.ps1` fails without it).
+5. Smoke test: add the source folder to `tools/UiPreview/UiPreview.csproj` and the tool to `tools/UiPreview/Program.cs`.
+6. `pack.ps1 -Tool <Name>`, release as above, then register `Itsum.<Name>` in the XrmToolBox Tool Library.
 
 ## Roadmap
 
 The goal is generic tools that anyone can adapt to their own way of working: every tool gets the same multi-environment view (DEV / TEST / PROD side by side), and configurations can be saved and shared.
 
-### D365 Audit Manager
+### Itsum Audit Manager
 
 - [x] **Solution-aware (ALM)** – filter by solution and add changes to an unmanaged solution instead of changing TEST/PROD directly.
 - [x] **Organization settings & audit log** – user access auditing, retention period, audit log size per table, audit history of a record.
@@ -133,7 +165,7 @@ The goal is generic tools that anyone can adapt to their own way of working: eve
 - [ ] **Baseline export/import** – save the audit configuration as JSON/CSV, keep it in source control, compare any environment against it and apply it.
 - [ ] **Bulk rules** – e.g. “all custom columns on”, “everything except system columns”, name patterns – across tables and environments.
 
-### D365 Translation Manager
+### Itsum Translation Manager
 
 - [x] **Export/import for translators or AI** – CSV (Excel) or JSON, then a preview to stage the changes one by one or all at once, save and publish.
 - [x] **Solution-aware** – filter by solution, add changes to an unmanaged solution.
@@ -150,7 +182,7 @@ The goal is generic tools that anyone can adapt to their own way of working: eve
 - [ ] **Security Role Compare** – privileges of security roles and column security profiles across environments, and align them.
 - [ ] **Plugin & API Overview** – plugin steps, custom APIs, webhooks and flows per environment, incl. enabled/disabled.
 
-Ideas and votes are welcome as [GitHub issues](https://github.com/Itsum/d365-xrmtoolbox-tools/issues).
+Ideas and votes are welcome as [GitHub issues](https://github.com/Itsum/xrmtoolbox-tools/issues).
 
 ## License
 

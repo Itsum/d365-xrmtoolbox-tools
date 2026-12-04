@@ -1,9 +1,9 @@
-using System;
+﻿using System;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     internal sealed class ActionDisposable : IDisposable
     {
@@ -59,7 +59,7 @@ namespace D365Tools.Shared
             var header = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 40,
+                Height = 44,
                 ColumnCount = 2,
                 RowCount = 1,
                 Padding = new Padding(8, 6, 8, 4)
@@ -99,7 +99,7 @@ namespace D365Tools.Shared
         public static Panel LogArea(LogPanel log)
         {
             var panel = UiTheme.Role(new Panel { Dock = DockStyle.Fill }, UiRole.Alt);
-            var caption = UiTheme.Role(new Label { Text = "Log", Dock = DockStyle.Top, Height = 24, Font = UiTheme.Bold, Padding = new Padding(8, 4, 0, 0) }, UiRole.Alt);
+            var caption = UiTheme.Role(new Label { Text = "Log", Dock = DockStyle.Top, Height = 26, Font = UiTheme.Bold, Padding = new Padding(8, 4, 0, 0) }, UiRole.Alt);
             log.Dock = DockStyle.Fill;
             panel.Controls.Add(log);
             panel.Controls.Add(caption);

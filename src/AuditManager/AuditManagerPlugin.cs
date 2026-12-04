@@ -2,10 +2,10 @@ using System.ComponentModel.Composition;
 using XrmToolBox.Extensibility;
 using XrmToolBox.Extensibility.Interfaces;
 
-namespace D365Tools.AuditManager
+namespace Itsum.AuditManager
 {
     [Export(typeof(IXrmToolBoxPlugin)),
-     ExportMetadata("Name", "D365 Audit Manager"),
+     ExportMetadata("Name", "Itsum Audit Manager"),
      ExportMetadata("Description", "Compare and change auditing of tables and columns across several environments (e.g. DEV/TEST/PROD) side by side. Tick, save in the background, publish only what changed."),
      ExportMetadata("SmallImageBase64", PluginIcons.Small),
      ExportMetadata("BigImageBase64", PluginIcons.Big),

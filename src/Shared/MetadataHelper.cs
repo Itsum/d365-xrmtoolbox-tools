@@ -9,7 +9,7 @@ using Microsoft.Xrm.Sdk.Metadata;
 using Microsoft.Xrm.Sdk.Metadata.Query;
 using Microsoft.Xrm.Sdk.Query;
 
-namespace D365Tools.Shared
+namespace Itsum.Shared
 {
     internal static class MetadataHelper
     {

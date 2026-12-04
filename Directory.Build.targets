@@ -1,0 +1,16 @@
+<Project>
+
+  <!-- Imported after each project, so the tool's own <Version> and <Product> are known here. -->
+  <PropertyGroup>
+    <!-- Project page on nuget.org / in the Tool Library and Help in XrmToolBox: the tool's README section,
+         e.g. Product "Itsum Audit Manager" → README heading "## Itsum Audit Manager" → #itsum-audit-manager -->
+    <ToolDocsUrl Condition="'$(ToolDocsUrl)' == '' and '$(Product)' != ''">$(RepositoryUrl)#$(Product.ToLowerInvariant().Replace(' ', '-'))</ToolDocsUrl>
+    <ToolDocsUrl Condition="'$(ToolDocsUrl)' == ''">$(RepositoryUrl)</ToolDocsUrl>
+    <NuspecProperties Condition="'$(NuspecFile)' != '' and '$(NuspecProperties)' == ''">version=$(Version);authors=$(Authors);copyright=$(Copyright);repositoryUrl=$(RepositoryUrl);projectUrl=$(ToolDocsUrl);configuration=$(Configuration)</NuspecProperties>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="HelpUrl" Value="$(ToolDocsUrl)" />
+  </ItemGroup>
+
+</Project>

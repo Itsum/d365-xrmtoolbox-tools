@@ -71,8 +71,8 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 New-Item -ItemType Directory -Force (Join-Path $root 'docs\icons') | Out-Null
 
 $targets = @(
-    @{ Project = 'D365AuditManager'; Namespace = 'D365Tools.AuditManager'; Drawer = ${function:Draw-Audit}; Png = 'audit-manager.png' },
-    @{ Project = 'D365TranslationManager'; Namespace = 'D365Tools.TranslationManager'; Drawer = ${function:Draw-Translation}; Png = 'translation-manager.png' }
+    @{ Project = 'AuditManager'; Namespace = 'Itsum.AuditManager'; Drawer = ${function:Draw-Audit}; Png = 'audit-manager.png' },
+    @{ Project = 'TranslationManager'; Namespace = 'Itsum.TranslationManager'; Drawer = ${function:Draw-Translation}; Png = 'translation-manager.png' }
 )
 
 foreach ($t in $targets) {
