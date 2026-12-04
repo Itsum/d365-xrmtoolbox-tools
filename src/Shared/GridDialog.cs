@@ -45,6 +45,7 @@ namespace Itsum.Shared
             ShowInTaskbar = false;
             MinimizeBox = false;
             Font = UiTheme.Regular;
+            ToolIcon.Apply(this);
 
             var infoLabel = UiTheme.Role(new Label { Text = info, Dock = DockStyle.Top, Height = 54, Padding = new Padding(12, 8, 12, 4), AutoEllipsis = true }, UiRole.Explain);
             // the info text gets as many lines as it needs (up to a limit)
@@ -222,6 +223,7 @@ namespace Itsum.Shared
                 form.Controls.AddRange(new Control[] { label, box, ok, cancel });
                 form.AcceptButton = ok;
                 form.CancelButton = cancel;
+                ToolIcon.Apply(form);
                 UiTheme.Apply(form);
                 form.BackColor = UiTheme.Surface;
                 return form.ShowDialog(owner) == DialogResult.OK ? box.Text.Trim() : null;

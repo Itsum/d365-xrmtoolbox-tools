@@ -1262,6 +1262,9 @@ namespace Itsum.UiPreview
                         var last = preview.Grid.Rows[preview.Grid.RowCount - 1];
                         results.Add(Check(Equals(last.Cells[0].Value, false) && (string)last.Cells[5].Value == "[space]Spaced Name[space]",
                             name, $"preview writes the spaces out (“{last.Cells[5].Value}”) and leaves the row unticked"));
+                        var small = preview.ShowIcon && preview.Icon != null ? new Icon(preview.Icon, 16, 16) : null;
+                        results.Add(Check(small != null && small.Width == 16, name, "dialog shows the tool's logo in the title bar (sharp 16 px image in the icon)"));
+                        small?.Dispose();
                         using (var bitmap = new Bitmap(preview.Width, preview.Height))
                         {
                             preview.DrawToBitmap(bitmap, new Rectangle(0, 0, preview.Width, preview.Height));

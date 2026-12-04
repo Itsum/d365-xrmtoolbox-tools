@@ -31,8 +31,9 @@ namespace Itsum.AuditManager
             MaximizeBox = false;
             ShowInTaskbar = false;
             Font = UiTheme.Regular;
+            ToolIcon.Apply(this);
 
-            _audit = new CheckBox { Text = "Start auditing (organization-wide)", Checked = auditEnabled, Left = 18, Top = 18, Width = 500 };
+            _audit =new CheckBox { Text = "Start auditing (organization-wide)", Checked = auditEnabled, Left = 18, Top = 18, Width = 500 };
             var auditHint = UiTheme.Role(new Label { Text = "Table and column auditing only takes effect while this is on.", Left = 36, Top = 42, Width = 490 }, UiRole.Secondary);
             _userAccess = new CheckBox { Text = "Log user access (when users sign in)", Checked = userAccess, Left = 18, Top = 74, Width = 500 };
             var retentionLabel = new Label { Text = "Keep audit logs for:", Left = 18, Top = 116, Width = 140 };

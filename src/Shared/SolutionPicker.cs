@@ -32,6 +32,7 @@ namespace Itsum.Shared
             ShowInTaskbar = false;
             MinimizeBox = false;
             Font = UiTheme.Regular;
+            ToolIcon.Apply(this);
 
             var top = new TableLayoutPanel { Dock = DockStyle.Top, Height = 44, ColumnCount = 3, Padding = new Padding(10, 8, 10, 4) };
             top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
