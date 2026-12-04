@@ -162,7 +162,8 @@ The goal is generic tools that anyone can adapt to their own way of working: eve
 - [x] **Solution-aware (ALM)** – filter by solution and add changes to an unmanaged solution instead of changing TEST/PROD directly.
 - [x] **Organization settings & audit log** – user access auditing, retention period, audit log size per table, audit history of a record.
 - [x] **Change log** – export of everything saved (old → new) for change management.
-- [ ] **Baseline export/import** – save the audit configuration as JSON/CSV, keep it in source control, compare any environment against it and apply it.
+- [x] **Comparison export (CSV)** – organization, tables and all columns of every environment side by side with a “differs” flag, for documentation or sign-off.
+- [ ] **Baseline import** – save the audit configuration as a baseline file, keep it in source control, compare any environment against it and apply it (the export exists already: comparison CSV).
 - [ ] **Bulk rules** – e.g. “all custom columns on”, “everything except system columns”, name patterns – across tables and environments.
 
 ### Itsum Translation Manager
@@ -171,15 +172,22 @@ The goal is generic tools that anyone can adapt to their own way of working: eve
 - [x] **Solution-aware** – filter by solution, add changes to an unmanaged solution.
 - [x] **Compare and copy between environments** – DEV → TEST/PROD with a preview of every different text.
 - [x] **Change log** – export of everything saved (old → new).
+- [x] **Find missing translations** – “Tables with ! only” (table name missing in a selected language) and “Only missing” (pink cells).
 - [ ] **Excel workbook (.xlsx) export/import** – one sheet per table (today: CSV that opens in Excel).
 - [ ] **More components** – view names, sitemap, dashboards, business process flow stages, app names, business rule messages, web resources (RESX).
 - [ ] **Search & replace + checks** – rename a term everywhere with preview, glossary, consistency and typo checks.
 
+### Both tools
+
+- [x] **Big environments** – searchable solution picker (hundreds of solutions), the last tables and solutions of each environment are suggested on the next start, stays responsive with 900+ tables.
+- [x] **Ctrl+F** jumps to the search box; Help opens the tool's own documentation.
+
 ### New tools (all with the multi-environment view)
 
+- [ ] **Security Roles & Teams Manager** – privileges of security roles, column security profiles and the roles and members of teams across environments side by side, and align them.
+- [ ] **Command Bar Editor** – command bar (ribbon) buttons of tables and apps with their visibility/enable rules and actions, edit and compare them across environments.
 - [ ] **Environment Variables** – values of all environment variables in DEV/TEST/PROD side by side, highlight differences, set values.
 - [ ] **Metadata Compare** – drift between environments: columns, choice values, forms, views, plugin steps.
-- [ ] **Security Role Compare** – privileges of security roles and column security profiles across environments, and align them.
 - [ ] **Plugin & API Overview** – plugin steps, custom APIs, webhooks and flows per environment, incl. enabled/disabled.
 
 Ideas and votes are welcome as [GitHub issues](https://github.com/Itsum/xrmtoolbox-tools/issues).

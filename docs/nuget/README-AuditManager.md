@@ -13,6 +13,7 @@ Compare and change auditing of tables and columns across several environments (e
 - Tick/untick, right-click a column header to enable/disable all visible rows, or **Align** settings from one environment to others
 - **Save in the background** – environments in parallel, keep working meanwhile; only the affected tables are published
 - **Solution-aware** – filter by a solution (searchable, recently used ones in the menu), add saved changes to an unmanaged solution
+- The last tables and solutions of each environment are suggested on the next start; **Ctrl+F** jumps to the search box
 - **Export comparison (CSV)** – every environment side by side, for documentation or sign-off
 - **Audit data** – organization settings (auditing, user access, retention), audit log size per table, audit history of a record
 - **Change log** export (CSV: environment, table, column, old → new)
