@@ -10,7 +10,7 @@
     <Description>XrmToolBox tool: view and edit labels of tables, columns, choices and forms in all installed languages.</Description>
     <!-- This tool's version = package version = DLL version (Tool Library requirement). 4 parts, must not end with .0.
          Released on its own with the GitHub release tag TranslationManager-v<Version> (see README → Release). -->
-    <Version>1.2026.12.2</Version>
+    <Version>1.2026.12.3</Version>
     <!-- NuGet package for the XrmToolBox Tool Library: dotnet pack (see pack.ps1); tokens come from Directory.Build.targets -->
     <NuspecFile>TranslationManager.nuspec</NuspecFile>
     <NoWarn>$(NoWarn);NU5100;NU5128</NoWarn>
